@@ -1,0 +1,39 @@
+/**
+ * The flaky-test task state machine (see M1 in the brief):
+ *
+ *   candidate -> confirmed_flaky -> fixing -> fixed
+ *                                          -> needs_human
+ *   candidate -> broken                 (report only, never fixed)
+ *   candidate -> (ignored, not stored as a terminal state; just never promoted)
+ */
+export type TaskState =
+  | "candidate"
+  | "confirmed_flaky"
+  | "fixing"
+  | "fixed"
+  | "needs_human"
+  | "broken";
+
+export const TASK_STATES: readonly TaskState[] = [
+  "candidate",
+  "confirmed_flaky",
+  "fixing",
+  "fixed",
+  "needs_human",
+  "broken",
+];
+
+export type FlakeCategory = "time" | "order" | "race" | "randomness" | "external_service" | "unknown";
+
+export interface TaskRecord {
+  readonly id: number;
+  readonly testId: string;
+  readonly state: TaskState;
+  readonly claimedBy: string | null;
+  readonly leaseExpiresAt: string | null;
+  readonly attempts: number;
+  readonly flakeRate: number | null;
+  readonly category: FlakeCategory | null;
+  readonly notes: string | null;
+  readonly updatedAt: string;
+}

@@ -1,0 +1,79 @@
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { loadConfig, NightShiftConfigError } from "./env.js";
+
+const MODEL = "openai:gpt-4o-mini";
+const TARGET_PATH = "/Users/example/programs/drop2";
+const OTHER_TARGET_PATH = "/x";
+
+const BASE_ENV = {
+  OMEGA_MODEL: MODEL,
+  TARGET_REPO_PATH: TARGET_PATH,
+};
+
+describe("loadConfig", () => {
+  it("loads required values and applies every documented default", () => {
+    const config = loadConfig({ ...BASE_ENV });
+    expect(config.omegaModel).toBe(MODEL);
+    expect(config.targetRepoPath).toBe(TARGET_PATH);
+    expect(config.runHours).toBe(6);
+    expect(config.maxUsd).toBe(5);
+    expect(config.dbPrefix).toBe("nightshift_test_");
+    expect(config.cachePrefix).toBe("nightshift_cache_");
+    expect(config.redisPrefix).toBe("nightshift:");
+    expect(config.queuePrefix).toBe("nightshift_queue_");
+    expect(config.queueDbPath).toBe(".omega-state/nightshift.sqlite");
+    expect(config.fakeModel).toBe(false);
+  });
+
+  it("requires TARGET_REPO_PATH", () => {
+    expect(() => loadConfig({ OMEGA_MODEL: MODEL })).toThrow(NightShiftConfigError);
+    expect(() => loadConfig({ OMEGA_MODEL: MODEL })).toThrow(/TARGET_REPO_PATH/);
+  });
+
+  it("requires OMEGA_MODEL unless NIGHTSHIFT_FAKE_MODEL is set", () => {
+    expect(() => loadConfig({ TARGET_REPO_PATH: OTHER_TARGET_PATH })).toThrow(/OMEGA_MODEL/);
+
+    const fake = loadConfig({ TARGET_REPO_PATH: OTHER_TARGET_PATH, NIGHTSHIFT_FAKE_MODEL: "1" });
+    expect(fake.fakeModel).toBe(true);
+    expect(fake.omegaModel).toBeUndefined();
+  });
+
+  it("accepts an explicit RUN_HOURS and MAX_USD override", () => {
+    const config = loadConfig({ ...BASE_ENV, RUN_HOURS: "8", MAX_USD: "12.5" });
+    expect(config.runHours).toBe(8);
+    expect(config.maxUsd).toBe(12.5);
+  });
+
+  it("rejects a non-numeric RUN_HOURS", () => {
+    expect(() => loadConfig({ ...BASE_ENV, RUN_HOURS: "forever" })).toThrow(/RUN_HOURS/);
+  });
+
+  it("rejects a zero or negative MAX_USD", () => {
+    expect(() => loadConfig({ ...BASE_ENV, MAX_USD: "0" })).toThrow(/MAX_USD/);
+    expect(() => loadConfig({ ...BASE_ENV, MAX_USD: "-1" })).toThrow(/MAX_USD/);
+  });
+
+  it("uses custom isolation prefixes and queue db path when set", () => {
+    const customQueueDbPath = join(tmpdir(), "nightshift-env-test", "custom.sqlite");
+    const config = loadConfig({
+      ...BASE_ENV,
+      NIGHTSHIFT_DB_PREFIX: "custom_db_",
+      NIGHTSHIFT_CACHE_PREFIX: "custom_cache_",
+      NIGHTSHIFT_REDIS_PREFIX: "custom:",
+      NIGHTSHIFT_QUEUE_PREFIX: "custom_queue_",
+      NIGHTSHIFT_QUEUE_DB_PATH: customQueueDbPath,
+    });
+    expect(config.dbPrefix).toBe("custom_db_");
+    expect(config.cachePrefix).toBe("custom_cache_");
+    expect(config.redisPrefix).toBe("custom:");
+    expect(config.queuePrefix).toBe("custom_queue_");
+    expect(config.queueDbPath).toBe(customQueueDbPath);
+  });
+
+  it("treats NIGHTSHIFT_FAKE_MODEL=true the same as \"1\"", () => {
+    expect(loadConfig({ TARGET_REPO_PATH: OTHER_TARGET_PATH, NIGHTSHIFT_FAKE_MODEL: "true" }).fakeModel).toBe(true);
+    expect(loadConfig({ ...BASE_ENV, NIGHTSHIFT_FAKE_MODEL: "0" }).fakeModel).toBe(false);
+  });
+});
