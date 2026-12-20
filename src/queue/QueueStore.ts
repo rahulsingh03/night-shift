@@ -53,8 +53,12 @@ export class QueueStore {
     if (dbPath !== ":memory:") mkdirSync(dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
     this.clock = options.clock ?? (() => new Date());
-    this.db.exec("PRAGMA journal_mode = WAL;");
+    // busy_timeout MUST be set first: it is itself what makes a concurrent process's lock wait
+    // and retry instead of throwing "database is locked" at once, and the very next statement
+    // (the WAL mode switch) is exactly the kind of brief exclusive lock two processes opening the
+    // same file at nearly the same moment can collide on.
     this.db.exec("PRAGMA busy_timeout = 5000;");
+    this.db.exec("PRAGMA journal_mode = WAL;");
     this.migrate();
   }
 
@@ -169,6 +173,26 @@ export class QueueStore {
   /** candidate -> broken. Report only: Night Shift never attempts to fix an always-failing test. */
   markBroken(testId: string, notes: string): TaskRecord {
     return this.transitionByTestId(testId, "candidate", "broken", { notes });
+  }
+
+  /**
+   * Updates category/notes on an already-confirmed test, without changing its state. This is what
+   * the Hunter agent's LLM step writes through its queue_recordHypothesis tool, once plain code has
+   * already confirmed the test flaky with a provisional category; it may be called more than once
+   * if the agent revises its hypothesis mid-run.
+   */
+  recordHypothesis(testId: string, details: { category: FlakeCategory; notes: string }): TaskRecord {
+    return this.inTransaction(() => {
+      const row = this.getByTestId(testId);
+      if (!row) throw new QueueStoreError(`Unknown test_id: ${testId}`);
+      if (row.state !== "confirmed_flaky") {
+        throw new QueueStoreError(
+          `Cannot record a hypothesis for ${testId}: it is ${row.state}, not confirmed_flaky.`
+        );
+      }
+      this.applyUpdate(row.id, "confirmed_flaky", { category: details.category, notes: details.notes });
+      return this.mustGetById(row.id);
+    });
   }
 
   /**

@@ -1,10 +1,11 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   createWorktree,
+  linkVendor,
   removeWorktree,
   resolvePinnedCommit,
   setupIsolatedWorkspaces,
@@ -19,13 +20,40 @@ function git(args: readonly string[], cwd: string): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 }
 
-/** A throwaway repo standing in for Drop, with one commit, so tests never touch a real checkout. */
+const APP_SUBDIR = "app";
+
+/**
+ * A throwaway repo standing in for Drop, with an app/ subdirectory holding a .env (APP_KEY plus a
+ * few other real-looking keys) and a vendor/ directory, so tests never touch a real checkout.
+ */
 function createFixtureRepo(root: string): string {
   const repoPath = join(root, "fixture-drop");
   git(["init", "-q", repoPath], root);
+  mkdirSync(join(repoPath, APP_SUBDIR), { recursive: true });
   writeFileSync(join(repoPath, "README.md"), "fixture drop repo\n", "utf8");
+  writeFileSync(
+    join(repoPath, APP_SUBDIR, ".env"),
+    ["APP_KEY=base64:fixture-key-not-real", "APP_NAME=FixtureDrop", "DB_CONNECTION=mysql", "REDIS_CLIENT=phpredis"].join("\n") + "\n",
+    "utf8"
+  );
+  writeFileSync(
+    join(repoPath, APP_SUBDIR, "phpunit.xml"),
+    [
+      "<?xml version=\"1.0\"?>",
+      "<phpunit><php>",
+      '<server name="APP_ENV" value="testing"/>',
+      '<server name="DB_DATABASE" value="drop_testing"/>',
+      '<server name="REDIS_DB" value="11" />',
+      "</php></phpunit>",
+      "",
+    ].join("\n"),
+    "utf8"
+  );
   git(["add", "."], repoPath);
   git(["-c", "user.email=test@nightshift.local", "-c", "user.name=Night Shift Test", "commit", "-q", "-m", "initial"], repoPath);
+  // vendor/ is created after the commit, like a real composer install, and must stay untracked.
+  mkdirSync(join(repoPath, APP_SUBDIR, "vendor"), { recursive: true });
+  writeFileSync(join(repoPath, APP_SUBDIR, "vendor", "autoload.php"), "<?php // fixture\n", "utf8");
   return repoPath;
 }
 
@@ -45,11 +73,18 @@ describe("workspace isolation", () => {
       cachePrefix: "nightshift_cache_",
       redisPrefix: "nightshift:",
       queuePrefix: "nightshift_queue_",
+      appSubdir: APP_SUBDIR,
+      dbHost: "127.0.0.1",
+      dbPort: 3306,
+      redisHost: "127.0.0.1",
+      redisPort: 6379,
     };
   });
 
   afterEach(() => {
-    rmSync(root, { recursive: true, force: true });
+    // maxRetries/retryDelay: a git worktree directory can briefly hold a lock file under heavy
+    // parallel test load; a bare force:true can race it as ENOTEMPTY, so retry a few times.
+    rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
   });
 
   it("builds distinct, non-overlapping env values for hunter and fixer", () => {
@@ -63,30 +98,71 @@ describe("workspace isolation", () => {
     expect(hunterEnv.queueName).not.toBe(fixerEnv.queueName);
   });
 
-  it("creates each role's worktree checked out at the pinned base commit", () => {
+  it("creates each role's worktree checked out at the pinned base commit, under appSubdir", () => {
     const handles = setupIsolatedWorkspaces(options);
     expect(handles).toHaveLength(2);
 
     for (const handle of handles) {
       const head = git(["rev-parse", "HEAD"], handle.path);
       expect(head).toBe(options.baseCommit);
+      expect(handle.appPath).toBe(join(handle.path, APP_SUBDIR));
+      expect(existsSync(join(handle.appPath, ".env"))).toBe(true); // the fixture's committed file is present
     }
   });
 
-  it("writes a role-specific .env.testing inside each worktree", () => {
+  it("generates a phpunit.nightshift.xml with DB_DATABASE/REDIS_DB stripped, so .env.testing's values win", () => {
     const handles = setupIsolatedWorkspaces(options);
     for (const handle of handles) {
-      const contents = readFileSync(join(handle.path, ".env.testing"), "utf8");
+      expect(handle.phpunitConfigPath).toBe(join(handle.appPath, "phpunit.nightshift.xml"));
+      const generated = readFileSync(handle.phpunitConfigPath!, "utf8");
+      expect(generated).not.toContain("DB_DATABASE");
+      expect(generated).not.toContain("REDIS_DB");
+      expect(generated).toContain('name="APP_ENV"');
+      // the original, tracked phpunit.xml in the worktree is untouched
+      expect(readFileSync(join(handle.appPath, "phpunit.xml"), "utf8")).toContain("DB_DATABASE");
+    }
+  });
+
+  it("writes a role-specific .env.testing inside each worktree's appSubdir, carrying APP_KEY forward", () => {
+    const handles = setupIsolatedWorkspaces(options);
+    for (const handle of handles) {
+      const contents = readFileSync(join(handle.appPath, ".env.testing"), "utf8");
+      expect(contents).toContain("APP_ENV=testing");
+      expect(contents).toContain("APP_KEY=base64:fixture-key-not-real"); // copied from the target's real .env
       expect(contents).toContain(`DB_DATABASE=${handle.env.dbDatabase}`);
+      expect(contents).toContain("DB_HOST=127.0.0.1");
       expect(contents).toContain(`REDIS_DB=${handle.env.redisDb}`);
       expect(contents).toContain(`CACHE_PREFIX=${handle.env.cachePrefix}`);
       expect(contents).toContain(`QUEUE_CONNECTION=${handle.env.queueName}`);
     }
 
     const [hunter, fixer] = handles;
-    const hunterEnvFile = readFileSync(join(hunter!.path, ".env.testing"), "utf8");
-    const fixerEnvFile = readFileSync(join(fixer!.path, ".env.testing"), "utf8");
+    const hunterEnvFile = readFileSync(join(hunter!.appPath, ".env.testing"), "utf8");
+    const fixerEnvFile = readFileSync(join(fixer!.appPath, ".env.testing"), "utf8");
     expect(hunterEnvFile).not.toBe(fixerEnvFile);
+  });
+
+  it("symlinks vendor/ from the target's checkout into each worktree, instead of a slow composer install", () => {
+    const handles = setupIsolatedWorkspaces(options);
+    for (const handle of handles) {
+      const vendorPath = join(handle.appPath, "vendor");
+      expect(lstatSync(vendorPath).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(vendorPath)).toBe(join(targetRepoPath, APP_SUBDIR, "vendor"));
+      expect(readFileSync(join(vendorPath, "autoload.php"), "utf8")).toContain("fixture");
+    }
+  });
+
+  it("linkVendor is a no-op when the link already exists or the source has no vendor yet", () => {
+    const appPath = join(root, "standalone-app");
+    mkdirSync(appPath, { recursive: true });
+    expect(() => linkVendor(targetRepoPath, appPath, APP_SUBDIR)).not.toThrow();
+    expect(existsSync(join(appPath, "vendor"))).toBe(true);
+    expect(() => linkVendor(targetRepoPath, appPath, APP_SUBDIR)).not.toThrow(); // second call: already linked
+
+    const noVendorYet = join(root, "no-vendor-app");
+    mkdirSync(noVendorYet, { recursive: true });
+    expect(() => linkVendor(join(root, "nowhere"), noVendorYet, APP_SUBDIR)).not.toThrow();
+    expect(existsSync(join(noVendorYet, "vendor"))).toBe(false);
   });
 
   it("isolates filesystem state: a write in one worktree never appears in the other or the origin repo", () => {
@@ -110,6 +186,19 @@ describe("workspace isolation", () => {
     expect(hunterStatus).not.toContain("fixer was here");
   });
 
+  it("setupIsolatedWorkspaces is idempotent: calling it again on an existing worktree reuses it (no git error)", () => {
+    const first = setupIsolatedWorkspaces(options);
+    const [hunterFirst] = first;
+    writeFileSync(join(hunterFirst!.appPath, "left-by-earlier-attempt.txt"), "still here\n", "utf8");
+
+    expect(() => setupIsolatedWorkspaces(options)).not.toThrow();
+    const second = setupIsolatedWorkspaces(options);
+    const [hunterSecond] = second;
+    expect(hunterSecond!.path).toBe(hunterFirst!.path);
+    // the worktree was reused, not recreated: an earlier attempt's file survives.
+    expect(readFileSync(join(hunterSecond!.appPath, "left-by-earlier-attempt.txt"), "utf8")).toBe("still here\n");
+  });
+
   it("allows two detached worktrees at the same commit to coexist, and removes them cleanly", () => {
     const hunterPath = join(options.workRoot, "hunter");
     const fixerPath = join(options.workRoot, "fixer");
@@ -128,10 +217,12 @@ describe("workspace isolation", () => {
     expect(afterRemoval).not.toContain(fixerPath);
   });
 
-  it("round-trips writeEnvTesting through worktreeEnv for a single role", () => {
+  it("round-trips writeEnvTesting through worktreeEnv for a single role, with no source .env present", () => {
     const env = worktreeEnv("hunter", options);
-    const dir = join(root, "standalone");
-    const path = writeEnvTesting(dir, env);
-    expect(readFileSync(path, "utf8")).toContain(`REDIS_DB=${env.redisDb}`);
+    const appPath = join(root, "standalone", APP_SUBDIR);
+    const path = writeEnvTesting(appPath, env, { ...options, targetRepoPath: join(root, "nowhere") });
+    const contents = readFileSync(path, "utf8");
+    expect(contents).toContain(`REDIS_DB=${env.redisDb}`);
+    expect(contents).not.toContain("APP_KEY="); // nothing to copy forward; absence, not a blank line
   });
 });

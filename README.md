@@ -10,56 +10,107 @@ This repo is independent of the target repo. Night Shift never edits Drop's main
 
 ## Status
 
-**M1 (Foundation) is built and tested.** M2 (Hunter), M3 (Fixer + Verifier) and M4 (Supervisor,
-resume, pull-the-plug) are not started yet.
+**M1 (Foundation), M2 (Hunter), M3 (Fixer + Verifier) and M4 (Supervisor, resume, pull-the-plug)
+are all built and tested.**
 
-## Architecture (M1)
-
-| Module | Responsibility |
-| --- | --- |
-| `src/queue/QueueStore.ts` | The only module that writes the task database (SQLite via `node:sqlite`). Atomic claim-with-lease so a dead worker's task is recoverable; state machine `candidate -> confirmed_flaky -> fixing -> fixed \| needs_human`, plus `candidate -> broken` (report only). |
-| `src/events/EventLog.ts` | Append-only JSONL run log at `runs/<run-id>/events.jsonl`. One JSON object per line, ISO-8601 UTC timestamps, a 60s heartbeat, and truncation so a single event never carries full suite output. |
-| `src/workspace/isolation.ts` | Creates one `git worktree` per role (`hunter`, `fixer`), all pinned to the same base commit of Drop, each with its own `.env.testing` (distinct DB name, Redis DB/prefix, cache prefix, queue name) so two isolated runs can never touch each other's data. |
-| `src/config/env.ts` | Reads `OMEGA_MODEL`, `TARGET_REPO_PATH`, `RUN_HOURS`, `MAX_USD` and the isolation prefixes from the environment. Nothing is hardcoded. |
-
-## Why these choices
-
-- **SQLite via `node:sqlite`, not `better-sqlite3`.** Node 22's built-in module needs no native
-  build step, which matters for a project that must run unattended and reproducibly. Every
-  claim/transition is one `UPDATE ... WHERE <state check>` inside a `BEGIN IMMEDIATE` transaction,
-  so SQLite's own file locking makes the claim atomic across processes, not just within one.
-- **Lease-based claims, not a `locked` boolean.** A boolean never clears itself if the worker that
-  set it dies. A lease with an expiry lets `claimForFixing` treat an expired lease exactly like no
-  lease at all, so a crashed worker's task becomes claimable again with no separate reconciliation
-  step.
-- **Detached `git worktree`s pinned to one commit, not branches (yet).** Two worktrees cannot both
-  check out the same branch, but they can both check out the same commit detached. That is what
-  lets Hunter and Fixer see identical code without fighting over a branch pointer. Fixer's own
-  branch (`nightshift/fix-<slug>`) is a per-task concern for M3, not the base worktree.
-- **One JSONL line per event, not a database table, for the run log.** A run log must stay
-  readable (`tail -f`) and durable even if the process is killed mid-write; `appendFileSync` with
-  one self-contained JSON object per line satisfies both with no framework.
-
-## Setup
+## Running it
 
 ```bash
 cp .env.example .env   # fill in OMEGA_MODEL and TARGET_REPO_PATH
 npm install
 npm run typecheck
-npm test               # unit tests + coverage (lcov written to coverage/)
+npm test                       # unit tests + coverage (lcov written to coverage/)
 npm run lint
+
+npm run nightshift                              # start a new run
+npm run nightshift -- --fake-model              # start a run with no model calls, no spend
+npm run nightshift -- --resume <run-id>         # continue a run after a crash or a stop
+bash scripts/pull-the-plug.sh [wait-seconds]    # kill -9 everything, resume, verify, PASS/FAIL
 ```
+
+Every run's state lives under `runs/<run-id>/`: `run.json` (the run record: deadline, budget,
+status), `events.jsonl` (the append-only log), `queue.sqlite` (the task database, shared by both
+roles), `hunter-tallies.sqlite` (Hunter's pass/fail counts, separate so `QueueStore` stays the only
+writer of the task table), and `spend.jsonl` (the cross-process spend ledger).
+
+## Architecture
+
+| Module | Responsibility |
+| --- | --- |
+| **M1 — Foundation** | |
+| `src/queue/QueueStore.ts` | The only module that writes the task database. Atomic claim-with-lease so a dead worker's task is recoverable; state machine `candidate -> confirmed_flaky -> fixing -> fixed \| needs_human`, plus `candidate -> broken` (report only). |
+| `src/events/EventLog.ts` | Append-only JSONL run log at `runs/<run-id>/events.jsonl`, with a 60s heartbeat and truncation so no event carries full suite output. |
+| `src/workspace/isolation.ts` | Creates one `git worktree` per role, pinned to the same base commit, each with its own `.env.testing`, a generated `phpunit.nightshift.xml` (strips the target's own hardcoded DB/Redis overrides so isolation actually takes effect), and a `vendor/` symlink back to the target (no per-worktree `composer install`). Idempotent: a `--resume` reuses an existing worktree instead of recreating it. |
+| `src/config/env.ts` | Reads every setting from the environment. Nothing is hardcoded. |
+| **M2 — Hunter** | |
+| `src/testrunner/PestRunner.ts`, `junit.ts` | Runs the target's test suite (random order, or one test by filter) with a timeout on every call, and parses PHPUnit's own `--log-junit` XML rather than its colored terminal text. |
+| `src/hunter/classify.ts` | The brief's plain-code rule: 10+ rounds, at least one pass and one fail -> flaky; all-fail -> broken (report only); all-pass -> ignore. |
+| `src/hunter/HunterTallyStore.ts` | Durable per-test pass/fail counts and a bounded sample of failure messages, kept outside the task table so `QueueStore` stays its only writer. |
+| `src/hunter/HunterAgent.ts` | The LLM step: after a test is confirmed flaky, reads the evidence and writes a hypothesis (category + notes). `RealHunterAgent` calls a real model through Omega's `runAgent`, offered `read_file`, `run_tests` (both sandboxed to Hunter's own worktree) and the one `queue_recordHypothesis` tool — Hunter has no write tool at all. `FakeHunterAgent` is the `--fake-model` stand-in. |
+| `src/hunter/huntLoop.ts` | The loop: a full-suite round with a fresh seed, then isolated reruns of the tests closest to a verdict. Never sleeps to fill time; a cycle with nothing to confirm still did real work. |
+| **M3 — Fixer + Verifier** | |
+| `src/workspace/gitOps.ts` | Branch/commit/reset helpers: `nightshift/fix-<slug>`, abandon-and-recreate on a failed attempt, never touching Drop's main branch. |
+| `src/fixer/classFilePath.ts` | Resolves a test's class name to its source file by PSR-4, so the Verifier can diff the test without any extra stored state. |
+| `src/verifier/diffGuard.ts` | Plain-code cheat detection: rejects a "fix" that only deletes/skips the test, removes an assertion, or adds a `sleep()`/retry to mask flakiness instead of fixing it. |
+| `src/verifier/Verifier.ts` | The plain-code gate, never the agent's own say-so: the diff guard, then 50 isolated runs and 10 full-suite random-order runs, all of which must pass. |
+| `src/fixer/FixerAgent.ts` | `RealFixerAgent` edits the worktree with `read_file`/`write_file` (sandboxed; refuses `.git/`, `vendor/`, `node_modules/`, any `.env*`) and `run_tests`; "done" is just the agent's turn ending — verification is entirely the Verifier's job. `FakeFixerAgent` is the `--fake-model` stand-in (edits nothing; the Verifier correctly rejects the unchanged file). |
+| `src/fixer/runFixer.ts` | Orchestrates one attempt: claim -> branch -> Fixer agent -> Verifier -> commit + `fixed` on pass, or abandon the branch and either retry (`confirmed_flaky`) or `needs_human` once `MAX_FIX_ATTEMPTS` (3) is reached. |
+| **M4 — Supervisor** | |
+| `src/supervisor/RunStore.ts` | `runs/<run-id>/run.json`: a fixed deadline set once at creation (`startedAt + RUN_HOURS`) that `--resume` continues toward, never extends. |
+| `src/supervisor/spendLedger.ts` | A cross-process, append-only USD ledger (Hunter and Fixer are separate OS processes, so no in-memory counter can see both). Priced with Omega's own `priceTokensUsd` against its built-in table; an unpriced model contributes `$0` and is marked `priced: false`, never a guessed number. |
+| `src/supervisor/Supervisor.ts` | Spawns Hunter and Fixer as separate processes with distinct worker ids, restarts a crashed one with exponential backoff (capped, gives up after `maxConsecutiveCrashes`), and stops everything — `SIGTERM` then `SIGKILL` after a grace period — once the run's deadline or spend cap is reached, with the reason logged and persisted. |
+| `src/cli/nightshift.ts`, `hunterWorker.ts`, `fixerWorker.ts` | The real entry points: create or resume the run, set up the worktrees, and run each role as its own `node` process. |
+| `src/cli/reconcile.ts` | The pull-the-plug drill's check: no task may reach a terminal state during the dead window between a kill and the next logged event, and every terminal state must be explained by a matching event — nothing silently appears. |
+| `scripts/pull-the-plug.sh` | Starts a run, waits, `kill -9`s every Night Shift process, resumes, reconciles, and prints `PASS`/`FAIL`. |
+
+## Why these choices
+
+- **SQLite via `node:sqlite`, not `better-sqlite3`.** Node's built-in module needs no native build
+  step. Every claim/transition is one `UPDATE ... WHERE <state check>` inside `BEGIN IMMEDIATE`, so
+  SQLite's own file locking makes it atomic across processes. `busy_timeout` is set **before** the
+  one-time `journal_mode=WAL` switch, not after: two processes opening the same new file at once
+  can otherwise collide on that very first statement before any timeout exists to retry it (found
+  by the real multi-process integration test, not by inspection). The supervisor also pre-creates
+  the shared queue database once, before spawning either worker, so that one-time switch never
+  races across processes at all.
+- **Lease-based claims, not a `locked` boolean.** A lease with an expiry lets a crashed worker's
+  task become claimable again with no separate reconciliation step; the Fixer reclaims expired
+  leases before every claim attempt.
+- **Detached `git worktree`s pinned to one commit.** Two worktrees can both check out the same
+  commit detached, which is what lets Hunter and Fixer see identical code without fighting over a
+  branch pointer. `isolation.ts` is idempotent so `--resume` reuses an existing worktree.
+- **`phpunit.nightshift.xml`, generated per worktree.** Laravel's dotenv loading never overwrites a
+  value `phpunit.xml` already set via `<server>`. Drop's own `phpunit.xml` hardcodes `DB_DATABASE`
+  and `REDIS_DB`, so without stripping those two overrides, Hunter's and Fixer's worktrees would
+  silently share Drop's own single test database and Redis DB no matter what `.env.testing` said.
+- **The Verifier is plain code, never the agent's own say-so.** Diff guard first (instant, free),
+  then 50 isolated runs and 10 full-suite random-order runs, all required to pass.
+- **A cross-process spend ledger, not an in-process budget object.** Hunter and Fixer are separate
+  OS processes by design, so only a shared, append-only file both can write to gives the supervisor
+  one true total. It is a polling cap (checked between model calls, not blocking the call that
+  crosses it), documented as such rather than overclaimed as Omega's own pre-call hard budget.
+- **One JSONL line per event, not a database table, for the run log.** It stays readable (`tail
+  -f`) and durable even if the process is killed mid-write.
 
 ## Environment variables
 
-See `.env.example`. In short: `OMEGA_MODEL` (provider-prefixed, e.g. `openai:gpt-4o-mini`),
-`TARGET_REPO_PATH` (absolute path to Drop), `RUN_HOURS` (default 6), `MAX_USD` (spend cap), and
-four namespacing prefixes (`NIGHTSHIFT_DB_PREFIX`, `NIGHTSHIFT_CACHE_PREFIX`,
-`NIGHTSHIFT_REDIS_PREFIX`, `NIGHTSHIFT_QUEUE_PREFIX`) that keep Hunter's and Fixer's worktrees from
-ever sharing a database, cache, Redis key or queue.
+See `.env.example` for the core ones (`OMEGA_MODEL`, `TARGET_REPO_PATH`, `RUN_HOURS`, `MAX_USD`,
+the four isolation prefixes). Additional settings, all with safe defaults in `src/config/env.ts`:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `NIGHTSHIFT_APP_SUBDIR` | `backend` | Subdirectory of the target repo holding `composer.json`/`phpunit.xml`/`tests`. |
+| `NIGHTSHIFT_DB_HOST` / `NIGHTSHIFT_DB_PORT` | `127.0.0.1` / `3306` | Where Night Shift's own test runs reach the target's MySQL, from outside its Docker network. |
+| `NIGHTSHIFT_REDIS_HOST` / `NIGHTSHIFT_REDIS_PORT` | `127.0.0.1` / `6379` | Same, for Redis. |
+| `NIGHTSHIFT_RUNS_ROOT` | `runs` | Directory holding `runs/<run-id>/`. |
+| `NIGHTSHIFT_WORK_ROOT` | `.work` | Directory holding `.work/hunter` and `.work/fixer`. |
+| `NIGHTSHIFT_QUEUE_DB_PATH` | `.omega-state/nightshift.sqlite` | Unused since M4 (the queue lives under `runs/<run-id>/queue.sqlite`, shared per run); kept for forward compatibility. |
+| `NIGHTSHIFT_FAKE_MODEL` | unset | `1` makes every agent decision stubbed (`FakeHunterAgent`/`FakeFixerAgent`), with no model call and no spend. Same effect as the `--fake-model` CLI flag. |
 
 ## Safety
 
 - Never modifies Drop's main branch, its working tree outside `.work/`, or its `.env`.
-- Every git operation Night Shift runs against Drop is scoped to one pinned commit's worktree.
+- Every git operation Night Shift runs against Drop is scoped to one pinned commit's worktree, or
+  the Fixer's own `nightshift/fix-<slug>` branch inside it.
+- The Fixer's `write_file` tool refuses `.git/`, `vendor/`, `node_modules/` and any `.env*` file.
 - No secrets are committed; `.env` is git-ignored, and `.env.example` ships with every value blank.

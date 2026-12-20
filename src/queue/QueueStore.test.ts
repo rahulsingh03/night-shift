@@ -42,6 +42,25 @@ describe("QueueStore", () => {
     expect(confirmed.category).toBe("race");
   });
 
+  it("records a hypothesis onto an already-confirmed test without changing its state", () => {
+    store.registerCandidate("t1");
+    store.confirmFlaky("t1", { flakeRate: 0.2, category: "unknown", notes: "pending hypothesis" });
+
+    const updated = store.recordHypothesis("t1", { category: "race", notes: "two writers race on a shared counter" });
+    expect(updated.state).toBe("confirmed_flaky");
+    expect(updated.category).toBe("race");
+    expect(updated.notes).toBe("two writers race on a shared counter");
+
+    // callable again, e.g. the agent revises its hypothesis
+    const revised = store.recordHypothesis("t1", { category: "time", notes: "actually it's a clock issue" });
+    expect(revised.category).toBe("time");
+  });
+
+  it("refuses to record a hypothesis for a test that isn't confirmed_flaky", () => {
+    store.registerCandidate("t1");
+    expect(() => store.recordHypothesis("t1", { category: "race", notes: "n" })).toThrow(QueueStoreError);
+  });
+
   it("refuses to confirm a test that is not a candidate", () => {
     store.registerCandidate("t1");
     store.confirmFlaky("t1", { flakeRate: 0.1, category: "unknown", notes: "n" });

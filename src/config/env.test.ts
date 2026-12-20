@@ -25,6 +25,39 @@ describe("loadConfig", () => {
     expect(config.queuePrefix).toBe("nightshift_queue_");
     expect(config.queueDbPath).toBe(".omega-state/nightshift.sqlite");
     expect(config.fakeModel).toBe(false);
+    expect(config.appSubdir).toBe("backend");
+    expect(config.dbHost).toBe("127.0.0.1");
+    expect(config.dbPort).toBe(3306);
+    expect(config.redisHost).toBe("127.0.0.1");
+    expect(config.redisPort).toBe(6379);
+    expect(config.runsRoot).toBe("runs");
+    expect(config.workRoot).toBe(".work");
+    expect(config.maxTokensPerTask).toBe(200_000);
+  });
+
+  it("accepts a custom per-task token cap", () => {
+    const config = loadConfig({ ...BASE_ENV, NIGHTSHIFT_MAX_TOKENS_PER_TASK: "50000" });
+    expect(config.maxTokensPerTask).toBe(50_000);
+  });
+
+  it("accepts overrides for the app subdirectory and DB/Redis host:port", () => {
+    const config = loadConfig({
+      ...BASE_ENV,
+      NIGHTSHIFT_APP_SUBDIR: "app",
+      NIGHTSHIFT_DB_HOST: "db.local",
+      NIGHTSHIFT_DB_PORT: "3307",
+      NIGHTSHIFT_REDIS_HOST: "cache.local",
+      NIGHTSHIFT_REDIS_PORT: "6380",
+      NIGHTSHIFT_RUNS_ROOT: "custom-runs",
+      NIGHTSHIFT_WORK_ROOT: "custom-work",
+    });
+    expect(config.appSubdir).toBe("app");
+    expect(config.dbHost).toBe("db.local");
+    expect(config.dbPort).toBe(3307);
+    expect(config.redisHost).toBe("cache.local");
+    expect(config.redisPort).toBe(6380);
+    expect(config.runsRoot).toBe("custom-runs");
+    expect(config.workRoot).toBe("custom-work");
   });
 
   it("requires TARGET_REPO_PATH", () => {

@@ -1,6 +1,8 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { readDotenvFile } from "./dotenv.js";
+import { writeNightShiftPhpunitConfig } from "./phpunitConfig.js";
 
 export type WorkerRole = "hunter" | "fixer";
 
@@ -31,12 +33,24 @@ export interface IsolationOptions {
   readonly cachePrefix: string;
   readonly redisPrefix: string;
   readonly queuePrefix: string;
+  /** Subdirectory of the target repo holding composer.json/phpunit.xml/tests, e.g. "backend". */
+  readonly appSubdir: string;
+  /** Host:port Night Shift's own test runs use to reach the target's MySQL and Redis. */
+  readonly dbHost: string;
+  readonly dbPort: number;
+  readonly redisHost: string;
+  readonly redisPort: number;
 }
 
 export interface WorktreeHandle {
   readonly role: WorkerRole;
+  /** The worktree root (the whole git worktree, e.g. drop2's copy). */
   readonly path: string;
+  /** Where composer.json/phpunit.xml/tests actually live: path joined with appSubdir. */
+  readonly appPath: string;
   readonly env: WorktreeEnv;
+  /** phpunit.nightshift.xml inside appPath, or null if the target had no phpunit.xml to copy. */
+  readonly phpunitConfigPath: string | null;
 }
 
 // Resolved through PATH by design: git's install location varies by OS and package manager, and
@@ -76,34 +90,98 @@ export function worktreeEnv(role: WorkerRole, options: IsolationOptions): Worktr
   };
 }
 
-/** Writes a worktree's own .env.testing, which its test run must be launched with. */
-export function writeEnvTesting(worktreePath: string, env: WorktreeEnv): string {
-  mkdirSync(worktreePath, { recursive: true });
-  const envPath = join(worktreePath, ".env.testing");
-  const lines = [
-    "APP_ENV=testing",
+/** Config keys copied verbatim from the target's own .env so the app still boots (e.g. APP_KEY). */
+const PASSTHROUGH_ENV_KEYS = [
+  "APP_KEY",
+  "APP_NAME",
+  "DB_CONNECTION",
+  "REDIS_CLIENT",
+  "REDIS_PASSWORD",
+  "SESSION_DRIVER",
+  "BROADCAST_CONNECTION",
+  "OCTANE_SERVER",
+] as const;
+
+/**
+ * Writes a worktree's own .env.testing, inside its appSubdir, which its test run must be launched
+ * with. Laravel loads .env.testing *instead of* .env (not merged with it) once APP_ENV=testing, so
+ * every value the app needs to boot (APP_KEY first) must be copied forward from the target's real
+ * .env, then overridden with this worktree's isolated database/cache/redis/queue names and with
+ * host:port values that resolve from outside the target's own Docker network.
+ */
+export function writeEnvTesting(
+  appPath: string,
+  env: WorktreeEnv,
+  options: Pick<IsolationOptions, "targetRepoPath" | "appSubdir" | "dbHost" | "dbPort" | "redisHost" | "redisPort">
+): string {
+  mkdirSync(appPath, { recursive: true });
+  const sourceEnvPath = join(options.targetRepoPath, options.appSubdir, ".env");
+  const sourceEnv = readDotenvFile(sourceEnvPath);
+
+  const lines = ["APP_ENV=testing"];
+  for (const key of PASSTHROUGH_ENV_KEYS) {
+    if (sourceEnv[key] !== undefined) lines.push(`${key}=${sourceEnv[key]}`);
+  }
+  lines.push(
+    `DB_HOST=${options.dbHost}`,
+    `DB_PORT=${options.dbPort}`,
     `DB_DATABASE=${env.dbDatabase}`,
+    `REDIS_HOST=${options.redisHost}`,
+    `REDIS_PORT=${options.redisPort}`,
     `REDIS_DB=${env.redisDb}`,
+    `CACHE_STORE=redis`,
     `CACHE_PREFIX=${env.cachePrefix}`,
     `NIGHTSHIFT_REDIS_PREFIX=${env.redisKeyPrefix}`,
-    `QUEUE_CONNECTION=${env.queueName}`,
-  ];
+    `QUEUE_CONNECTION=${env.queueName}`
+  );
+  const envPath = join(appPath, ".env.testing");
   writeFileSync(envPath, `${lines.join("\n")}\n`, "utf8");
   return envPath;
 }
 
 /**
+ * Symlinks the app's vendor/ directory from the target's own checkout into the worktree's app
+ * directory. git worktree only brings tracked files; vendor/ is gitignored, so without this every
+ * worktree would need its own `composer install` (slow, and a network install the brief reserves
+ * for the operator's approval). Both worktrees are pinned to the same commit, so the same
+ * composer.lock applies, and sharing the directory read-only this way is safe: neither Hunter
+ * (no write tool) nor Fixer (sandboxed away from vendor/) can edit it.
+ */
+export function linkVendor(targetRepoPath: string, appPath: string, appSubdir: string): void {
+  const vendorLink = join(appPath, "vendor");
+  if (existsSync(vendorLink)) return;
+  const sourceVendor = join(targetRepoPath, appSubdir, "vendor");
+  if (!existsSync(sourceVendor)) return; // nothing to link yet; the caller's own composer install still runs normally
+  symlinkSync(sourceVendor, vendorLink, "dir");
+}
+
+/** True when worktreePath already looks like a git worktree (has a .git file/dir), so --resume skips re-creating it. */
+function isExistingWorktree(worktreePath: string): boolean {
+  return existsSync(join(worktreePath, ".git"));
+}
+
+/**
  * Sets up one isolated worktree per role, all pinned to the same base commit, each with its own
- * .env.testing. This is the only function the supervisor calls to prepare Hunter's and Fixer's
- * workspaces; every path and config value it returns is specific to one role.
+ * .env.testing and a vendor/ symlink. This is the only function the supervisor calls to prepare
+ * Hunter's and Fixer's workspaces; every path and config value it returns is specific to one role.
+ *
+ * Idempotent by design: a worktree that already exists (a --resume of an earlier run) is reused
+ * as is — its own branch/edits are left untouched — rather than recreated, since `git worktree
+ * add` refuses an existing path. .env.testing and the generated phpunit config are rewritten
+ * every call regardless, so a changed Redis/DB host or port takes effect on resume too.
  */
 export function setupIsolatedWorkspaces(options: IsolationOptions): WorktreeHandle[] {
   mkdirSync(options.workRoot, { recursive: true });
   return WORKER_ROLES.map((role) => {
     const worktreePath = join(options.workRoot, role);
-    createWorktree(options.targetRepoPath, worktreePath, options.baseCommit);
+    if (!isExistingWorktree(worktreePath)) {
+      createWorktree(options.targetRepoPath, worktreePath, options.baseCommit);
+    }
+    const appPath = join(worktreePath, options.appSubdir);
     const env = worktreeEnv(role, options);
-    writeEnvTesting(worktreePath, env);
-    return { role, path: worktreePath, env };
+    writeEnvTesting(appPath, env, options);
+    linkVendor(options.targetRepoPath, appPath, options.appSubdir);
+    const phpunitConfigPath = writeNightShiftPhpunitConfig(appPath);
+    return { role, path: worktreePath, appPath, env, phpunitConfigPath };
   });
 }

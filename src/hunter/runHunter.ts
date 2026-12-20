@@ -1,0 +1,195 @@
+import type { EventLog } from "../events/EventLog.js";
+import { PestRunner } from "../testrunner/PestRunner.js";
+import { testId as buildTestId } from "../testrunner/junit.js";
+import type { TestCaseResult } from "../testrunner/types.js";
+import { QueueStore } from "../queue/QueueStore.js";
+import type { Classification } from "./classify.js";
+import { classify, MIN_ROUNDS } from "./classify.js";
+import { HunterTallyStore } from "./HunterTallyStore.js";
+import type { HunterAgent } from "./HunterAgent.js";
+
+export interface HunterContext {
+  readonly runner: PestRunner;
+  /** The Hunter worktree's appPath (composer root): every run_tests call here is scoped to it. */
+  readonly cwd: string;
+  readonly queue: QueueStore;
+  readonly tallies: HunterTallyStore;
+  readonly agent: HunterAgent;
+  readonly events: EventLog;
+  readonly minRounds?: number;
+  readonly timeoutMs?: number;
+}
+
+export interface AppliedOutcome {
+  readonly testId: string;
+  readonly classification: Classification;
+}
+
+/** failed and error both count as a failure for the flaky/broken/ignore rule; skipped is not evidence. */
+function normalizeStatus(status: TestCaseResult["status"]): "passed" | "failed" | null {
+  if (status === "skipped") return null;
+  return status === "passed" ? "passed" : "failed";
+}
+
+/**
+ * Applies one round's observed cases to the queue and tally store: registers a never-seen test as
+ * a candidate, records its pass/fail, and — once classify() has enough rounds to decide — confirms
+ * it flaky, marks it broken, or starts ignoring it. A test already past "candidate" in the queue
+ * (confirmed, fixing, fixed, needs_human or broken by an earlier run) is skipped entirely, per the
+ * brief's "the Hunter skips tests already past candidate" rule, so Hunter never fights the Fixer
+ * over state and never redoes work a previous run already finished.
+ *
+ * Confirmed-flaky tests are returned for the caller to run the (async) hypothesis step on; their
+ * tally entry is deleted only after that step reads the evidence, so a caller that never calls it
+ * for some reason does not lose the failure-message sample.
+ */
+export function applyObservations(
+  cases: readonly TestCaseResult[],
+  queue: QueueStore,
+  tallies: HunterTallyStore,
+  minRounds: number = MIN_ROUNDS
+): AppliedOutcome[] {
+  const outcomes: AppliedOutcome[] = [];
+  for (const testCase of cases) {
+    const status = normalizeStatus(testCase.status);
+    if (status === null) continue;
+
+    const testIdValue = buildTestId(testCase);
+    const existingTask = queue.getByTestId(testIdValue);
+    if (existingTask && existingTask.state !== "candidate") continue;
+    if (!existingTask) queue.registerCandidate(testIdValue);
+
+    const tally = tallies.record(testIdValue, status, testCase.message);
+    const classification = classify(tally, minRounds);
+    if (classification === "pending") continue;
+
+    if (classification === "flaky") {
+      const flakeRate = tally.passed / (tally.passed + tally.failed);
+      queue.confirmFlaky(testIdValue, { flakeRate, category: "unknown", notes: "awaiting hypothesis" });
+    } else if (classification === "broken") {
+      queue.markBroken(testIdValue, `always failed across ${tally.passed + tally.failed} rounds`);
+      tallies.delete(testIdValue);
+    } else {
+      tallies.delete(testIdValue); // "ignore": always passed; stop tracking, never promote
+    }
+    outcomes.push({ testId: testIdValue, classification });
+  }
+  return outcomes;
+}
+
+/** Runs the Hunter agent's hypothesis step for each newly confirmed test, then clears its tally. */
+export async function hypothesizeForConfirmed(
+  confirmedTestIds: readonly string[],
+  queue: QueueStore,
+  tallies: HunterTallyStore,
+  agent: HunterAgent,
+  events: EventLog
+): Promise<void> {
+  for (const testIdValue of confirmedTestIds) {
+    const tally = tallies.get(testIdValue);
+    const task = queue.getByTestId(testIdValue);
+    if (!tally || !task) continue;
+    const hypothesis = await agent.hypothesize({
+      testId: testIdValue,
+      flakeRate: task.flakeRate ?? 0,
+      failureMessages: tally.messages,
+    });
+    if (task.category !== hypothesis.category || task.notes !== hypothesis.notes) {
+      queue.recordHypothesis(testIdValue, hypothesis);
+    }
+    tallies.delete(testIdValue);
+    events.write({
+      agent: "hunter",
+      task: testIdValue,
+      type: "confirmed_flaky",
+      detail: `category=${hypothesis.category} notes=${hypothesis.notes}`,
+    });
+  }
+}
+
+/** Runs the full suite once with the given random seed, applies observations, and hypothesizes. */
+export async function runFullSuiteRound(ctx: HunterContext, seed: number): Promise<AppliedOutcome[]> {
+  const started = Date.now();
+  const result = await ctx.runner.run({
+    cwd: ctx.cwd,
+    randomOrderSeed: seed,
+    ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
+  });
+  ctx.events.write({
+    agent: "hunter",
+    task: null,
+    type: "round_finished",
+    detail: `mode=full_suite seed=${seed} exit=${result.exitCode} cases=${result.cases.length} durationMs=${Date.now() - started}`,
+  });
+
+  const outcomes = applyObservations(result.cases, ctx.queue, ctx.tallies, ctx.minRounds);
+  const confirmed = outcomes.filter((outcome) => outcome.classification === "flaky").map((outcome) => outcome.testId);
+  for (const brokenId of outcomes.filter((o) => o.classification === "broken").map((o) => o.testId)) {
+    ctx.events.write({ agent: "hunter", task: brokenId, type: "marked_broken", detail: "always failed; report only" });
+  }
+  await hypothesizeForConfirmed(confirmed, ctx.queue, ctx.tallies, ctx.agent, ctx.events);
+  return outcomes;
+}
+
+/** Runs exactly one test in isolation (no random order contention from other tests) for more evidence. */
+export async function runIsolatedRerun(ctx: HunterContext, testIdValue: string, filter: string): Promise<AppliedOutcome | null> {
+  const task = ctx.queue.getByTestId(testIdValue);
+  if (task && task.state !== "candidate") return null; // already past candidate; nothing to do
+
+  const result = await ctx.runner.run({
+    cwd: ctx.cwd,
+    filter,
+    ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
+  });
+  const matching = result.cases.find((testCase) => buildTestId(testCase) === testIdValue);
+  ctx.events.write({
+    agent: "hunter",
+    task: testIdValue,
+    type: "round_finished",
+    detail: `mode=isolated status=${matching?.status ?? "not_found"}`,
+  });
+  if (!matching) return null;
+
+  const outcomes = applyObservations([matching], ctx.queue, ctx.tallies, ctx.minRounds);
+  const [outcome] = outcomes;
+  if (!outcome) return null;
+  if (outcome.classification === "flaky") {
+    await hypothesizeForConfirmed([outcome.testId], ctx.queue, ctx.tallies, ctx.agent, ctx.events);
+  } else if (outcome.classification === "broken") {
+    ctx.events.write({ agent: "hunter", task: outcome.testId, type: "marked_broken", detail: "always failed; report only" });
+  }
+  return outcome;
+}
+
+/**
+ * Tests worth re-running in isolation right now: seen at least once, still undecided, ordered so
+ * the ones closest to a verdict (the most rounds already observed) go first — that reaches a
+ * decision with the fewest additional runs. Capped at `limit` per call, since the brief's "no
+ * padding" rule means each Hunter cycle should do a bounded, real amount of work, not everything
+ * pending at once.
+ */
+export function selectIsolatedRerunCandidates(
+  tallies: HunterTallyStore,
+  queue: QueueStore,
+  limit: number,
+  minRounds: number = MIN_ROUNDS
+): string[] {
+  return tallies
+    .listAll()
+    .filter((tally) => {
+      const total = tally.passed + tally.failed;
+      if (total === 0 || total >= minRounds) return false;
+      const task = queue.getByTestId(tally.testId);
+      return !task || task.state === "candidate";
+    })
+    .sort((a, b) => b.passed + b.failed - (a.passed + a.failed))
+    .slice(0, limit)
+    .map((tally) => tally.testId);
+}
+
+/** Builds a PHPUnit --filter argument for one test id ("Class::name"), escaping regex metacharacters in the name. */
+export function filterForTestId(testIdValue: string): string {
+  const separatorIndex = testIdValue.lastIndexOf("::");
+  const name = separatorIndex === -1 ? testIdValue : testIdValue.slice(separatorIndex + 2);
+  return name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}

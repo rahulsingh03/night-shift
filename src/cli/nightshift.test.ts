@@ -1,0 +1,159 @@
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { loadRun } from "../supervisor/RunStore.js";
+import { main } from "./nightshift.js";
+
+// Test-only helper for a fixture repo; same PATH-by-design reasoning as other gitOps-adjacent tests.
+function git(args: readonly string[], cwd: string): string {
+  // eslint-disable-next-line sonarjs/no-os-command-from-path
+  return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+}
+
+/**
+ * A fixture target repo standing in for Drop: a backend/ app with a .env, a phpunit.xml, one test
+ * file, and a fake vendor/bin/pest that always reports one passing test. Real enough for the real
+ * Hunter/Fixer worker processes to run against, with no PHP and no network involved.
+ */
+function createFixtureTargetRepo(root: string): string {
+  const repoPath = join(root, "fixture-drop");
+  git(["init", "-q", repoPath], root);
+  const backend = join(repoPath, "backend");
+  mkdirSync(join(backend, "tests"), { recursive: true });
+  mkdirSync(join(backend, "vendor", "bin"), { recursive: true });
+  writeFileSync(join(backend, ".env"), "APP_KEY=base64:fixture\n", "utf8");
+  writeFileSync(join(backend, "phpunit.xml"), "<phpunit><php></php></phpunit>\n", "utf8");
+  writeFileSync(join(backend, "tests", "FooTest.php"), "<?php\nit('t', function () {\n    expect(true)->toBeTrue();\n});\n", "utf8");
+
+  const pestPath = join(backend, "vendor", "bin", "pest");
+  writeFileSync(
+    pestPath,
+    [
+      "#!/usr/bin/env node",
+      'import { writeFileSync } from "node:fs";',
+      "const args = process.argv.slice(2);",
+      'const junitIdx = args.indexOf("--log-junit");',
+      'writeFileSync(args[junitIdx + 1], \'<testsuite><testcase name="t" class="FooTest"/></testsuite>\', "utf8");',
+      "process.exit(0);",
+      "",
+    ].join("\n"),
+    "utf8"
+  );
+  chmodSync(pestPath, 0o755);
+
+  git(["add", "."], repoPath);
+  git(["-c", "user.email=t@t.local", "-c", "user.name=T", "commit", "-q", "-m", "initial"], repoPath);
+  return repoPath;
+}
+
+const ENV_KEYS = [
+  "OMEGA_MODEL",
+  "TARGET_REPO_PATH",
+  "RUN_HOURS",
+  "MAX_USD",
+  "NIGHTSHIFT_FAKE_MODEL",
+  "NIGHTSHIFT_APP_SUBDIR",
+  "NIGHTSHIFT_RUNS_ROOT",
+  "NIGHTSHIFT_WORK_ROOT",
+  "NIGHTSHIFT_QUEUE_DB_PATH",
+] as const;
+
+describe("nightshift main (real child processes, --fake-model)", () => {
+  let root: string;
+  let targetRepoPath: string;
+  let savedEnv: Record<string, string | undefined>;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "nightshift-e2e-"));
+    targetRepoPath = createFixtureTargetRepo(root);
+    savedEnv = {};
+    for (const key of ENV_KEYS) savedEnv[key] = process.env[key];
+  });
+
+  afterEach(() => {
+    for (const key of ENV_KEYS) {
+      if (savedEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = savedEnv[key];
+    }
+    rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  });
+
+  it(
+    "spawns real hunter and fixer processes, runs until the deadline, and stops gracefully",
+    async () => {
+      process.env.TARGET_REPO_PATH = targetRepoPath;
+      // ~12s: generous enough for two tsx-cold-start child processes to finish start-up and run
+      // at least one real round before the supervisor's 5s poll notices the deadline has passed.
+      process.env.RUN_HOURS = String(12 / 3600);
+      process.env.MAX_USD = "100";
+      process.env.NIGHTSHIFT_APP_SUBDIR = "backend";
+      process.env.NIGHTSHIFT_RUNS_ROOT = join(root, "runs");
+      process.env.NIGHTSHIFT_WORK_ROOT = join(root, ".work");
+      process.env.NIGHTSHIFT_QUEUE_DB_PATH = join(root, "state.sqlite");
+
+      await main(["--fake-model"]); // the brief's own flag spelling, not just the env var
+
+      const runsRoot = join(root, "runs");
+      const runDirs = readdirSync(runsRoot);
+      expect(runDirs).toHaveLength(1);
+      const runId = runDirs[0]!;
+
+      const record = loadRun(runsRoot, runId);
+      expect(record.status).toBe("stopped");
+      expect(record.stopReason).toBe("deadline_reached");
+
+      const events = readFileSync(join(runsRoot, runId, "events.jsonl"), "utf8")
+        .split("\n")
+        .filter((line) => line.length > 0)
+        .map((line) => JSON.parse(line) as { agent: string; type: string });
+
+      expect(events.some((e) => e.agent === "supervisor" && e.type === "run_started")).toBe(true);
+      expect(events.some((e) => e.agent === "hunter" && e.type === "worker_ready")).toBe(true);
+      expect(events.some((e) => e.agent === "fixer" && e.type === "worker_ready")).toBe(true);
+      // the real Hunter worker process actually ran at least one real round against the fake pest binary
+      expect(events.some((e) => e.agent === "hunter" && e.type === "round_finished")).toBe(true);
+      expect(events.some((e) => e.agent === "supervisor" && e.type === "run_stopped")).toBe(true);
+    },
+    30_000
+  );
+
+  it(
+    "--resume <run-id> reuses the same run and worktrees, and never extends the fixed deadline",
+    async () => {
+      process.env.TARGET_REPO_PATH = targetRepoPath;
+      process.env.RUN_HOURS = String(12 / 3600);
+      process.env.MAX_USD = "100";
+      process.env.NIGHTSHIFT_APP_SUBDIR = "backend";
+      process.env.NIGHTSHIFT_RUNS_ROOT = join(root, "runs");
+      process.env.NIGHTSHIFT_WORK_ROOT = join(root, ".work");
+      process.env.NIGHTSHIFT_QUEUE_DB_PATH = join(root, "state.sqlite");
+
+      await main(["--fake-model"]);
+
+      const runsRoot = join(root, "runs");
+      const [runId] = readdirSync(runsRoot);
+      const firstRecord = loadRun(runsRoot, runId!);
+      expect(firstRecord.status).toBe("stopped");
+
+      await main(["--resume", runId!, "--fake-model"]);
+
+      // the same run id, the same fixed deadline (resume never extends it), stopped again
+      expect(readdirSync(runsRoot)).toEqual([runId]);
+      const secondRecord = loadRun(runsRoot, runId!);
+      expect(secondRecord.deadlineAt).toBe(firstRecord.deadlineAt);
+      expect(secondRecord.status).toBe("stopped");
+
+      const events = readFileSync(join(runsRoot, runId!, "events.jsonl"), "utf8")
+        .split("\n")
+        .filter((line) => line.length > 0)
+        .map((line) => JSON.parse(line) as { agent: string; type: string });
+      expect(events.filter((e) => e.agent === "supervisor" && e.type === "run_started")).toHaveLength(1);
+      expect(events.some((e) => e.agent === "supervisor" && e.type === "run_resumed")).toBe(true);
+      // the worktree from the first leg is reused, not recreated: git worktree add would throw otherwise
+      expect(events.filter((e) => e.agent === "supervisor" && e.type === "run_stopped")).toHaveLength(2);
+    },
+    45_000
+  );
+});

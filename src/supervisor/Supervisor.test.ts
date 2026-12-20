@@ -1,0 +1,203 @@
+import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { EventLog } from "../events/EventLog.js";
+import { createRun, loadRun } from "./RunStore.js";
+import { SpendLedger } from "./spendLedger.js";
+import { Supervisor, type SupervisedProcess, type WorkerRole } from "./Supervisor.js";
+
+let nextFakePid = 1;
+
+/** A fake child process: an EventEmitter with the pid/kill shape Supervisor needs, plus test hooks. */
+class FakeProcess extends EventEmitter implements SupervisedProcess {
+  pid = nextFakePid++;
+  killedWith: NodeJS.Signals[] = [];
+  kill(signal?: NodeJS.Signals): boolean {
+    this.killedWith.push(signal ?? "SIGTERM");
+    return true;
+  }
+  exit(code: number | null, signal: NodeJS.Signals | null = null): void {
+    this.emit("exit", code, signal);
+  }
+}
+
+/** A controllable fake clock + timer queue, so backoff/poll logic is deterministic and instant. */
+class FakeScheduler {
+  now = 0;
+  private nextHandle = 1;
+  private readonly timers = new Map<number, { dueAt: number; fn: () => void }>();
+
+  clock = (): number => this.now;
+  setTimer = (fn: () => void, ms: number): number => {
+    const handle = this.nextHandle++;
+    this.timers.set(handle, { dueAt: this.now + ms, fn });
+    return handle;
+  };
+  clearTimer = (handle: unknown): void => {
+    this.timers.delete(handle as number);
+  };
+
+  /** Advances the fake clock and runs every timer whose due time has passed, in due-time order. */
+  advance(ms: number): void {
+    this.now += ms;
+    for (;;) {
+      const due = [...this.timers.entries()].filter(([, t]) => t.dueAt <= this.now).sort((a, b) => a[1].dueAt - b[1].dueAt);
+      const next = due[0];
+      if (!next) break;
+      const [handle, timer] = next;
+      this.timers.delete(handle);
+      timer.fn();
+    }
+  }
+}
+
+describe("Supervisor", () => {
+  let dir: string;
+  let runsRoot: string;
+  let events: EventLog;
+  let ledger: SpendLedger;
+  let scheduler: FakeScheduler;
+  let processes: Record<WorkerRole, FakeProcess[]>;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "nightshift-supervisor-"));
+    runsRoot = join(dir, "runs");
+    events = new EventLog(join(runsRoot, "run-1", "events.jsonl"), "supervisor");
+    ledger = new SpendLedger(join(runsRoot, "run-1", "spend.jsonl"));
+    scheduler = new FakeScheduler();
+    processes = { hunter: [], fixer: [] };
+    createRun(runsRoot, {
+      runId: "run-1",
+      runHours: 6,
+      maxUsd: 1,
+      baseCommit: "abc",
+      targetRepoPath: "/x",
+      fakeModel: true,
+      now: new Date(0),
+    });
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  function spawn(role: WorkerRole): FakeProcess {
+    const proc = new FakeProcess();
+    processes[role].push(proc);
+    return proc;
+  }
+
+  function makeSupervisor(overrides: Partial<ConstructorParameters<typeof Supervisor>[0]> = {}): Supervisor {
+    return new Supervisor({
+      runsRoot,
+      runId: "run-1",
+      spendLedger: ledger,
+      events,
+      spawn,
+      loadRunRecord: () => loadRun(runsRoot, "run-1"),
+      clock: scheduler.clock,
+      setTimer: scheduler.setTimer,
+      clearTimer: scheduler.clearTimer,
+      ...overrides,
+    });
+  }
+
+  it("spawns one process per role on start()", () => {
+    const supervisor = makeSupervisor();
+    supervisor.start();
+    expect(processes.hunter).toHaveLength(1);
+    expect(processes.fixer).toHaveLength(1);
+  });
+
+  it("restarts a worker that exits non-zero, with exponential backoff", async () => {
+    const supervisor = makeSupervisor({ baseBackoffMs: 1_000, maxBackoffMs: 30_000 });
+    supervisor.start();
+
+    processes.hunter[0]!.exit(1); // crash
+    expect(processes.hunter).toHaveLength(1); // not yet: backoff hasn't elapsed
+
+    scheduler.advance(999);
+    expect(processes.hunter).toHaveLength(1);
+    scheduler.advance(1); // 1000ms total: first backoff fires
+    expect(processes.hunter).toHaveLength(2);
+
+    processes.hunter[1]!.exit(1); // second consecutive crash: backoff doubles to 2000ms
+    scheduler.advance(1999);
+    expect(processes.hunter).toHaveLength(2);
+    scheduler.advance(1);
+    expect(processes.hunter).toHaveLength(3);
+  });
+
+  it("restarts a worker that exits cleanly (code 0) immediately, with no backoff and no crash count", async () => {
+    const supervisor = makeSupervisor();
+    supervisor.start();
+    processes.hunter[0]!.exit(0);
+    expect(processes.hunter).toHaveLength(2); // restarted at once
+  });
+
+  it("gives up on a role after maxConsecutiveCrashes and stops the whole run", async () => {
+    const supervisor = makeSupervisor({ baseBackoffMs: 10, maxBackoffMs: 10, maxConsecutiveCrashes: 2 });
+    supervisor.start();
+
+    processes.hunter[0]!.exit(1);
+    scheduler.advance(10);
+    processes.hunter[1]!.exit(1);
+    scheduler.advance(10);
+    processes.hunter[2]!.exit(1); // third crash, over the max of 2
+
+    expect(supervisor.getStopReason()).toBe("worker_exhausted");
+    await supervisor.waitUntilStopped();
+    expect(loadRun(runsRoot, "run-1").status).toBe("stopped");
+    expect(loadRun(runsRoot, "run-1").stopReason).toBe("worker_exhausted");
+  });
+
+  it("stops gracefully (SIGTERM both workers) once the run's deadline passes", async () => {
+    const supervisor = makeSupervisor({ pollIntervalMs: 1_000 });
+    supervisor.start();
+
+    scheduler.advance(6 * 60 * 60 * 1000 + 1_000); // past the 6-hour deadline, plus one poll tick
+
+    expect(supervisor.getStopReason()).toBe("deadline_reached");
+    expect(processes.hunter[0]!.killedWith).toContain("SIGTERM");
+    expect(processes.fixer[0]!.killedWith).toContain("SIGTERM");
+    await supervisor.waitUntilStopped();
+    expect(loadRun(runsRoot, "run-1").stopReason).toBe("deadline_reached");
+  });
+
+  it("stops once the spend ledger reaches maxUsd, even before the deadline", async () => {
+    const supervisor = makeSupervisor({ pollIntervalMs: 1_000 });
+    supervisor.start();
+
+    ledger.recordRunOutput("hunter", "openai:gpt-4o-mini", { inputTokens: 50_000_000, outputTokens: 50_000_000 }); // definitely over $1
+    scheduler.advance(1_000);
+
+    expect(supervisor.getStopReason()).toBe("budget_exhausted");
+  });
+
+  it("does not restart a worker that exits after stop() was called", async () => {
+    const supervisor = makeSupervisor();
+    supervisor.start();
+    supervisor.stop("manual");
+    processes.hunter[0]!.exit(1); // exits (simulating SIGTERM took effect) after stop
+    expect(processes.hunter).toHaveLength(1); // no restart
+  });
+
+  it("stop() is idempotent: calling it twice does not double-kill or double-write the run record", () => {
+    const supervisor = makeSupervisor();
+    supervisor.start();
+    supervisor.stop("manual");
+    supervisor.stop("manual");
+    expect(processes.hunter[0]!.killedWith).toHaveLength(1);
+  });
+
+  it("escalates to SIGKILL if a worker has not exited within the grace period after SIGTERM", () => {
+    const supervisor = makeSupervisor();
+    supervisor.start();
+    supervisor.stop("manual");
+    expect(processes.hunter[0]!.killedWith).toEqual(["SIGTERM"]);
+    scheduler.advance(5_000);
+    expect(processes.hunter[0]!.killedWith).toEqual(["SIGTERM", "SIGKILL"]);
+  });
+});

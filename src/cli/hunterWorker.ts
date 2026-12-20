@@ -1,0 +1,50 @@
+#!/usr/bin/env node
+import { loadConfig } from "../config/env.js";
+import { runHuntLoop } from "../hunter/huntLoop.js";
+import { isPastDeadline, loadRun } from "../supervisor/RunStore.js";
+import { buildHunterResources } from "../supervisor/buildContexts.js";
+
+/**
+ * The Hunter worker process. Spawned by the supervisor with NIGHTSHIFT_RUN_ID set; reads every
+ * other setting from the environment via loadConfig(), per the brief's "model and budget settings
+ * live in env" rule. Runs hunt cycles forever until the run's deadline, its spend cap, or a
+ * SIGTERM/SIGINT from the supervisor says to stop — never padding: a cycle with nothing to confirm
+ * still ran a real full-suite round, and the next cycle starts at once with a new seed.
+ */
+async function main(): Promise<void> {
+  const config = loadConfig();
+  const runId = process.env.NIGHTSHIFT_RUN_ID;
+  if (!runId) {
+    process.stderr.write("hunterWorker: NIGHTSHIFT_RUN_ID is required.\n");
+    process.exitCode = 1;
+    return;
+  }
+
+  const record = loadRun(config.runsRoot, runId);
+  const resources = buildHunterResources(config, runId);
+  resources.events.startHeartbeat();
+
+  let stopRequested = false;
+  const requestStop = (signal: string): void => {
+    stopRequested = true;
+    resources.events.write({ agent: "hunter", task: null, type: "stop_requested", detail: signal });
+  };
+  process.once("SIGTERM", () => requestStop("SIGTERM"));
+  process.once("SIGINT", () => requestStop("SIGINT"));
+
+  const shouldStop = (): boolean =>
+    stopRequested || isPastDeadline(record, new Date()) || resources.spendLedger.totalUsd() >= config.maxUsd;
+
+  resources.events.write({ agent: "hunter", task: null, type: "worker_ready", detail: `runId=${runId}` });
+  try {
+    await runHuntLoop(resources.context, Date.now(), shouldStop);
+  } finally {
+    resources.events.write({ agent: "hunter", task: null, type: "worker_stopping", detail: "loop exited" });
+    resources.close();
+  }
+}
+
+main().catch((error: unknown) => {
+  process.stderr.write(`hunterWorker: fatal: ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
+  process.exitCode = 1;
+});
