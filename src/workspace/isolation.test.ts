@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -456,6 +456,80 @@ describe("workspace isolation", () => {
     expect(hunter.workspaceOutcome).toBe("workspace_recreated");
     expect(existsSync(join(hunter.path, "not-a-worktree.txt"))).toBe(false);
     expect(git(["rev-parse", "HEAD"], hunter.path)).toBe(options.baseCommit);
+    // moved aside, never deleted: the original content survives under a <role>.stale-<ms> sibling
+    const staleDirs = readdirSync(options.workRoot).filter((name) => name.startsWith("hunter.stale-"));
+    expect(staleDirs).toHaveLength(1);
+    expect(readFileSync(join(options.workRoot, staleDirs[0]!, "not-a-worktree.txt"), "utf8")).toBe(
+      "plain directory, never registered\n"
+    );
+  });
+
+  it(
+    "regression (repro b, npm run nightshift -- --fake-model): an existing UNREGISTERED directory at " +
+      ".work/<role> no longer makes `git worktree add` fail with \"already exists\"",
+    () => {
+      const hunterPath = join(options.workRoot, "hunter");
+      // A plain directory that was never a git worktree at all (e.g. left behind by something
+      // other than Night Shift, or a first `mkdir` that ran before `git worktree add` could).
+      mkdirSync(join(hunterPath, "nested"), { recursive: true });
+      writeFileSync(join(hunterPath, "nested", "leftover.txt"), "not a worktree\n", "utf8");
+      expect(listWorktrees(targetRepoPath).some((w) => w.path === hunterPath)).toBe(false);
+
+      const handles = setupIsolatedWorkspaces(options);
+      const hunter = handles.find((h) => h.role === "hunter")!;
+
+      expect(hunter.workspaceOutcome).toBe("workspace_recreated");
+      expect(git(["rev-parse", "HEAD"], hunter.path)).toBe(options.baseCommit);
+      // the unregistered directory was renamed aside, not deleted
+      const staleDirs = readdirSync(options.workRoot).filter((name) => name.startsWith("hunter.stale-"));
+      expect(staleDirs).toHaveLength(1);
+      expect(existsSync(join(options.workRoot, staleDirs[0]!, "nested", "leftover.txt"))).toBe(true);
+    }
+  );
+
+  it(
+    "regression (repro a, npm run nightshift -- --fake-model): a registered-but-unhealthy worktree " +
+      "(its own .git lost without git being told) no longer makes `git worktree add` fail with \"already exists\"",
+    () => {
+      const first = setupIsolatedWorkspaces(options);
+      const [hunterFirst] = first;
+      const hunterPath = hunterFirst!.path;
+
+      // Still registered with git -- `git worktree list` knows about it -- but unhealthy: its own
+      // .git marker is gone (e.g. an interrupted manual cleanup, or a crash between removing files
+      // and telling git). Before this fix, isolation.ts deleted such a directory with `rmSync` and
+      // went straight to `git worktree add`, which failed with `fatal: '<path>' already exists`
+      // because git still considered the path claimed until a *second* `git worktree prune` (run
+      // after the directory is actually gone) told it otherwise.
+      rmSync(join(hunterPath, ".git"), { recursive: true, force: true });
+      expect(existsSync(join(hunterPath, ".git"))).toBe(false);
+      expect(listWorktrees(targetRepoPath).some((w) => w.path === hunterPath)).toBe(true);
+
+      const handles = setupIsolatedWorkspaces(options);
+      const hunter = handles.find((h) => h.role === "hunter")!;
+
+      expect(hunter.workspaceOutcome).toBe("workspace_recreated");
+      expect(existsSync(join(hunter.path, ".git"))).toBe(true);
+      expect(git(["rev-parse", "HEAD"], hunter.path)).toBe(options.baseCommit);
+      // moved aside, never deleted
+      const staleDirs = readdirSync(options.workRoot).filter((name) => name.startsWith("hunter.stale-"));
+      expect(staleDirs).toHaveLength(1);
+    }
+  );
+
+  it("running setupIsolatedWorkspaces twice in a row from a clean start never throws and reuses the second time", () => {
+    expect(() => setupIsolatedWorkspaces(options)).not.toThrow();
+    let second: ReturnType<typeof setupIsolatedWorkspaces> = [];
+    expect(() => {
+      second = setupIsolatedWorkspaces(options);
+    }).not.toThrow();
+
+    for (const handle of second) {
+      expect(handle.workspaceOutcome).toBe("workspace_reused");
+    }
+    // no stale siblings should ever appear on the ordinary reuse path
+    const staleDirs = readdirSync(options.workRoot).filter((name) => name.includes(".stale-"));
+    expect(staleDirs).toHaveLength(0);
   });
 
   it("case: registration is stale (worktree created then its directory deleted outside git) -- prunes and recreates", () => {

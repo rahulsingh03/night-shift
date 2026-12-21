@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import type { TestFrameworkAdapter } from "../adapters/types.js";
 import type { EventLog } from "../events/EventLog.js";
@@ -187,20 +187,28 @@ function looksLikeWorktreeDir(worktreePath: string): boolean {
 /**
  * Classifies and, if needed, repairs one role's worktree before it is used, so a restarted run
  * (the pull-the-plug drill resumes mid-run) never calls `git worktree add` on a path git already
- * manages, and never silently rebuilds a worktree holding a Fixer's in-progress fix:
+ * manages, and never silently rebuilds a worktree holding a Fixer's in-progress fix. Paths are
+ * compared by realpath against `git worktree list --porcelain`'s own paths, since that is what git
+ * itself resolves symlinks against.
  *
  * - Registered in `git worktree list` and healthy (not prunable, `.git` present on disk): reused
  *   as is. The caller resets the Hunter's worktree to the pinned base commit separately; the
  *   Fixer's worktree and its `nightshift/fix-*` branch are left completely alone here, because the
  *   queue (not this module) knows whether a task is mid-fix on it.
- * - Registered but stale (prunable), or a directory sits at the path without being registered (or
- *   without looking like a worktree): `git worktree prune` clears git's own stale bookkeeping,
- *   then, only once the resolved path is confirmed to be inside workRoot, the directory is removed
- *   and a fresh worktree created at the pinned commit. Refuses (throws) instead of deleting
- *   anything that resolves outside workRoot.
+ * - Registered but stale, or a directory sits at the path without being registered, or without
+ *   looking like a worktree: `git worktree prune` first clears any registration whose directory is
+ *   already gone. If a directory still sits at the path afterward (an unregistered directory, or a
+ *   registered-but-broken worktree whose directory git does not yet consider missing), it is never
+ *   deleted -- only renamed aside to `<role>.stale-<unix-ms>` next to it (refusing, instead, if the
+ *   resolved path is outside workRoot), so forensics on it stay possible. `git worktree prune` runs
+ *   once more right after the rename: moving the directory away is what makes git itself notice a
+ *   registered worktree's directory is now missing and drop that stale registration -- skipping
+ *   this second prune is exactly what used to make the following `git worktree add` fail with
+ *   "already exists" (git still reference-counted the old path even though it had just been
+ *   emptied). Only then is a fresh worktree created at the pinned commit.
  * - Missing entirely (no registration, no directory): a fresh worktree is created.
  */
-function ensureRoleWorktree(options: IsolationOptions, worktreePath: string, baseCommit: string): WorkspaceOutcome {
+function ensureRoleWorktree(options: IsolationOptions, role: WorkerRole, worktreePath: string, baseCommit: string): WorkspaceOutcome {
   const registered = listWorktrees(options.targetRepoPath);
   const resolvedWorktreePath = tryRealpath(worktreePath);
   const entry = registered.find((candidate) => tryRealpath(candidate.path) === resolvedWorktreePath);
@@ -210,20 +218,28 @@ function ensureRoleWorktree(options: IsolationOptions, worktreePath: string, bas
     return "workspace_reused";
   }
 
-  if (entry === undefined && !existsSync(worktreePath)) {
-    createWorktree(options.targetRepoPath, worktreePath, baseCommit);
-    return "workspace_created";
+  const hadSomethingAtPath = entry !== undefined || existsSync(worktreePath);
+
+  // Clears any registration git already considers stale (its directory already gone); harmless,
+  // including as a no-op, in every other case.
+  runGit(["worktree", "prune"], options.targetRepoPath);
+
+  if (existsSync(worktreePath)) {
+    // A directory still sits here -- either never registered at all, or registered but unhealthy
+    // (the prune above only clears a registration whose directory is gone, never one that exists
+    // but looks broken). Move it aside rather than delete it, so nothing already on disk is lost,
+    // and refuse outright if the resolved path somehow lands outside workRoot.
+    assertPathInsideRoot(options.workRoot, worktreePath, "move aside stale workspace");
+    const stalePath = join(dirname(worktreePath), `${role}.stale-${Date.now()}`);
+    renameSync(worktreePath, stalePath);
+    // The directory git had registered at worktreePath, if any, is now gone from that path: prune
+    // again so git drops that now-stale registration before `git worktree add` tries to reclaim
+    // the same path (without this, git still treats the path as claimed and `add` fails).
+    runGit(["worktree", "prune"], options.targetRepoPath);
   }
 
-  // Stale registration, or an unregistered/broken directory sitting at the path: prune git's own
-  // bookkeeping first, then only remove the directory once it is confirmed to live inside workRoot.
-  runGit(["worktree", "prune"], options.targetRepoPath);
-  if (existsSync(worktreePath)) {
-    assertPathInsideRoot(options.workRoot, worktreePath, "remove and recreate workspace");
-    rmSync(worktreePath, { recursive: true, force: true });
-  }
   createWorktree(options.targetRepoPath, worktreePath, baseCommit);
-  return "workspace_recreated";
+  return hadSomethingAtPath ? "workspace_recreated" : "workspace_created";
 }
 
 /** Builds the per-role env values. Each field is namespaced so no two roles ever share state. */
@@ -514,7 +530,7 @@ export function setupIsolatedWorkspaces(options: IsolationOptions): WorktreeHand
   mkdirSync(options.workRoot, { recursive: true });
   return WORKER_ROLES.map((role) => {
     const worktreePath = join(options.workRoot, role);
-    const workspaceOutcome = ensureRoleWorktree(options, worktreePath, options.baseCommit);
+    const workspaceOutcome = ensureRoleWorktree(options, role, worktreePath, options.baseCommit);
     options.events?.write({
       agent: "supervisor",
       task: null,
