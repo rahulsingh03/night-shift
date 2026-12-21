@@ -9,7 +9,12 @@ export interface NightShiftConfig {
   readonly omegaModel: string | undefined;
   /** Absolute path to the target Laravel repo (Drop) this run hunts and fixes flaky tests in. */
   readonly targetRepoPath: string;
-  /** Subdirectory of the target repo holding composer.json/phpunit.xml/tests (Drop: "backend"). */
+  /**
+   * Subdirectory of the target repo holding composer.json/phpunit.xml/tests (Drop: "backend").
+   * A property of the target repo, not of Night Shift's own behavior, so it is named TARGET_*
+   * like TARGET_REPO_PATH rather than NIGHTSHIFT_*. Git worktrees are still created at the target
+   * repo's own root; only appPath (worktree root + this subdir) is where tests actually run.
+   */
   readonly appSubdir: string;
   /** How many hours one run is allowed to work before stopping gracefully. */
   readonly runHours: number;
@@ -102,7 +107,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): NightShiftConf
   return {
     omegaModel,
     targetRepoPath: readRequired(env, "TARGET_REPO_PATH"),
-    appSubdir: env.NIGHTSHIFT_APP_SUBDIR?.trim() || DEFAULT_APP_SUBDIR,
+    appSubdir: env.TARGET_APP_SUBDIR?.trim() || DEFAULT_APP_SUBDIR,
     runHours: readPositiveNumber(env, "RUN_HOURS", DEFAULT_RUN_HOURS),
     maxUsd: readPositiveNumber(env, "MAX_USD", DEFAULT_MAX_USD),
     dbPrefix: env.NIGHTSHIFT_DB_PREFIX?.trim() || DEFAULT_DB_PREFIX,

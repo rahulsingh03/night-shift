@@ -43,7 +43,7 @@ describe("loadConfig", () => {
   it("accepts overrides for the app subdirectory and DB/Redis host:port", () => {
     const config = loadConfig({
       ...BASE_ENV,
-      NIGHTSHIFT_APP_SUBDIR: "app",
+      TARGET_APP_SUBDIR: "app",
       NIGHTSHIFT_DB_HOST: "db.local",
       NIGHTSHIFT_DB_PORT: "3307",
       NIGHTSHIFT_REDIS_HOST: "cache.local",

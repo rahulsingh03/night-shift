@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -17,10 +17,10 @@ function git(args: readonly string[], cwd: string): string {
  * file, and a fake vendor/bin/pest that always reports one passing test. Real enough for the real
  * Hunter/Fixer worker processes to run against, with no PHP and no network involved.
  */
-function createFixtureTargetRepo(root: string): string {
-  const repoPath = join(root, "fixture-drop");
+function createFixtureTargetRepo(root: string, subdir = "backend", repoName = "fixture-drop"): string {
+  const repoPath = join(root, repoName);
   git(["init", "-q", repoPath], root);
-  const backend = join(repoPath, "backend");
+  const backend = join(repoPath, subdir);
   mkdirSync(join(backend, "tests"), { recursive: true });
   mkdirSync(join(backend, "vendor", "bin"), { recursive: true });
   writeFileSync(join(backend, ".env"), "APP_KEY=base64:fixture\n", "utf8");
@@ -54,7 +54,7 @@ const ENV_KEYS = [
   "RUN_HOURS",
   "MAX_USD",
   "NIGHTSHIFT_FAKE_MODEL",
-  "NIGHTSHIFT_APP_SUBDIR",
+  "TARGET_APP_SUBDIR",
   "NIGHTSHIFT_RUNS_ROOT",
   "NIGHTSHIFT_WORK_ROOT",
   "NIGHTSHIFT_QUEUE_DB_PATH",
@@ -88,7 +88,7 @@ describe("nightshift main (real child processes, --fake-model)", () => {
       // at least one real round before the supervisor's 5s poll notices the deadline has passed.
       process.env.RUN_HOURS = String(12 / 3600);
       process.env.MAX_USD = "100";
-      process.env.NIGHTSHIFT_APP_SUBDIR = "backend";
+      process.env.TARGET_APP_SUBDIR = "backend";
       process.env.NIGHTSHIFT_RUNS_ROOT = join(root, "runs");
       process.env.NIGHTSHIFT_WORK_ROOT = join(root, ".work");
       process.env.NIGHTSHIFT_QUEUE_DB_PATH = join(root, "state.sqlite");
@@ -125,7 +125,7 @@ describe("nightshift main (real child processes, --fake-model)", () => {
       process.env.TARGET_REPO_PATH = targetRepoPath;
       process.env.RUN_HOURS = String(12 / 3600);
       process.env.MAX_USD = "100";
-      process.env.NIGHTSHIFT_APP_SUBDIR = "backend";
+      process.env.TARGET_APP_SUBDIR = "backend";
       process.env.NIGHTSHIFT_RUNS_ROOT = join(root, "runs");
       process.env.NIGHTSHIFT_WORK_ROOT = join(root, ".work");
       process.env.NIGHTSHIFT_QUEUE_DB_PATH = join(root, "state.sqlite");
@@ -155,5 +155,41 @@ describe("nightshift main (real child processes, --fake-model)", () => {
       expect(events.filter((e) => e.agent === "supervisor" && e.type === "run_stopped")).toHaveLength(2);
     },
     45_000
+  );
+
+  it(
+    "TARGET_APP_SUBDIR threads through real worker processes to a non-default app directory, " +
+      "while the git worktree itself still sits at the repo root",
+    async () => {
+      const customRepoPath = createFixtureTargetRepo(root, "application", "fixture-drop-custom-subdir");
+      process.env.TARGET_REPO_PATH = customRepoPath;
+      process.env.RUN_HOURS = String(12 / 3600);
+      process.env.MAX_USD = "100";
+      process.env.TARGET_APP_SUBDIR = "application";
+      process.env.NIGHTSHIFT_RUNS_ROOT = join(root, "runs");
+      process.env.NIGHTSHIFT_WORK_ROOT = join(root, ".work");
+      process.env.NIGHTSHIFT_QUEUE_DB_PATH = join(root, "state.sqlite");
+
+      await main(["--fake-model"]);
+
+      const runsRoot = join(root, "runs");
+      const [runId] = readdirSync(runsRoot);
+      const record = loadRun(runsRoot, runId!);
+      expect(record.status).toBe("stopped");
+
+      // the worktree root is the whole git worktree (never subdir-scoped); only appPath
+      // (worktree root + TARGET_APP_SUBDIR) is where composer.json/phpunit.xml/tests/vendor live.
+      expect(existsSync(join(root, ".work", "hunter", "application", "phpunit.xml"))).toBe(true);
+      expect(existsSync(join(root, ".work", "hunter", ".git"))).toBe(true); // the worktree itself, at the root
+      expect(existsSync(join(root, ".work", "hunter", "backend"))).toBe(false); // never falls back to the default
+
+      const events = readFileSync(join(runsRoot, runId!, "events.jsonl"), "utf8")
+        .split("\n")
+        .filter((line) => line.length > 0)
+        .map((line) => JSON.parse(line) as { agent: string; type: string });
+      // the real Hunter worker process actually found and ran the fake pest binary under application/
+      expect(events.some((e) => e.agent === "hunter" && e.type === "round_finished")).toBe(true);
+    },
+    30_000
   );
 });

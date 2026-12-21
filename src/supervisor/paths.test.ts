@@ -25,4 +25,14 @@ describe("runPathsFor", () => {
     // worktree paths are per-role, not per-run: both roles' isolation already keeps them separate
     expect(a.hunterWorktreePath).toBe(b.hunterWorktreePath);
   });
+
+  it("derives appPath from a non-default TARGET_APP_SUBDIR, with the worktree root unaffected", () => {
+    const customConfig = { runsRoot: "runs", workRoot: ".work", appSubdir: "application" };
+    const paths = runPathsFor(customConfig, "run-1");
+    // the worktree root itself never moves: only appPath (worktree + subdir) changes
+    expect(paths.hunterWorktreePath).toBe(".work/hunter");
+    expect(paths.fixerWorktreePath).toBe(".work/fixer");
+    expect(paths.hunterAppPath).toBe(".work/hunter/application");
+    expect(paths.fixerAppPath).toBe(".work/fixer/application");
+  });
 });

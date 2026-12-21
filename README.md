@@ -99,7 +99,7 @@ the four isolation prefixes). Additional settings, all with safe defaults in `sr
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `NIGHTSHIFT_APP_SUBDIR` | `backend` | Subdirectory of the target repo holding `composer.json`/`phpunit.xml`/`tests`. |
+| `TARGET_APP_SUBDIR` | `backend` | Subdirectory of the target repo holding `composer.json`/`phpunit.xml`/`tests`. A property of the target repo, not of Night Shift's own behavior, so it is named `TARGET_*` like `TARGET_REPO_PATH` rather than `NIGHTSHIFT_*`. Git worktrees are still created at the target repo's own root; only `appPath` (worktree root + this subdir) is where the test runner's cwd, the vendor/ symlink, and `.env.testing` all live. |
 | `NIGHTSHIFT_DB_HOST` / `NIGHTSHIFT_DB_PORT` | `127.0.0.1` / `3306` | Where Night Shift's own test runs reach the target's MySQL, from outside its Docker network. |
 | `NIGHTSHIFT_REDIS_HOST` / `NIGHTSHIFT_REDIS_PORT` | `127.0.0.1` / `6379` | Same, for Redis. |
 | `NIGHTSHIFT_RUNS_ROOT` | `runs` | Directory holding `runs/<run-id>/`. |
