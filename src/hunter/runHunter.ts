@@ -1,12 +1,47 @@
 import type { TestRunner } from "../adapters/types.js";
 import type { EventLog } from "../events/EventLog.js";
+import { isInfrastructureFailure } from "../testrunner/infrastructureFailure.js";
 import { testId as buildTestId } from "../testrunner/junit.js";
-import type { TestCaseResult } from "../testrunner/types.js";
+import type { TestCaseResult, TestRunResult } from "../testrunner/types.js";
 import { QueueStore } from "../queue/QueueStore.js";
 import type { Classification } from "./classify.js";
 import { classify, MIN_ROUNDS } from "./classify.js";
 import { HunterTallyStore } from "./HunterTallyStore.js";
 import type { HunterAgent } from "./HunterAgent.js";
+
+/**
+ * Thrown when a run_tests call produced nothing usable about any test's flakiness — a spawn error,
+ * exit code -1, or zero parsed cases (see isInfrastructureFailure). Never "a test round": the
+ * caller (huntLoop.ts) must count this toward its own consecutive-failure backoff/halt, not feed
+ * it to applyObservations() or classify()'s round tally.
+ */
+export class InfrastructureFailureError extends Error {
+  constructor(
+    message: string,
+    readonly result: TestRunResult
+  ) {
+    super(message);
+    this.name = "InfrastructureFailureError";
+  }
+}
+
+/**
+ * Logs the one event an infrastructure failure gets — command, cwd, exit code, and the last 20
+ * lines of stderr only (never stdout, which can be large and is usually irrelevant to "why didn't
+ * this even start") — then returns the error for the caller to throw. A single call site for both
+ * runFullSuiteRound and runIsolatedRerun keeps that "logged once, with these exact fields" contract
+ * in one place.
+ */
+function logInfrastructureFailure(ctx: HunterContext, result: TestRunResult): InfrastructureFailureError {
+  const stderrTail = result.stderr.split("\n").slice(-20).join("\n");
+  ctx.events.write({
+    agent: "hunter",
+    task: null,
+    type: "infrastructure_failure",
+    detail: `command=${result.command} cwd=${ctx.cwd} exit=${result.exitCode} cases=${result.cases.length} stderrTail=${JSON.stringify(stderrTail)}`,
+  });
+  return new InfrastructureFailureError(`test runner failed: exit=${result.exitCode} cases=${result.cases.length}`, result);
+}
 
 export interface HunterContext {
   /** The target project's TestFrameworkAdapter (Hunter only ever needs its run() capability). */
@@ -116,6 +151,9 @@ export async function runFullSuiteRound(ctx: HunterContext, seed: number): Promi
     randomOrderSeed: seed,
     ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
   });
+  if (isInfrastructureFailure(result)) {
+    throw logInfrastructureFailure(ctx, result);
+  }
   ctx.events.write({
     agent: "hunter",
     task: null,
@@ -142,6 +180,9 @@ export async function runIsolatedRerun(ctx: HunterContext, testIdValue: string, 
     filter,
     ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
   });
+  if (isInfrastructureFailure(result)) {
+    throw logInfrastructureFailure(ctx, result);
+  }
   const matching = result.cases.find((testCase) => buildTestId(testCase) === testIdValue);
   ctx.events.write({
     agent: "hunter",

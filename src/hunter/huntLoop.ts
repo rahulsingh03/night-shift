@@ -1,5 +1,12 @@
+import { WorkerHaltedError } from "../supervisor/workerHalt.js";
 import type { HunterContext } from "./runHunter.js";
-import { filterForTestId, runFullSuiteRound, runIsolatedRerun, selectIsolatedRerunCandidates } from "./runHunter.js";
+import {
+  filterForTestId,
+  InfrastructureFailureError,
+  runFullSuiteRound,
+  runIsolatedRerun,
+  selectIsolatedRerunCandidates,
+} from "./runHunter.js";
 
 export interface HuntCycleOptions {
   /** Deterministic across a resume: seeds are derived from this plus the cycle counter, never Math.random. */
@@ -32,23 +39,80 @@ export async function runHuntCycle(ctx: HunterContext, options: HuntCycleOptions
   ctx.events.write({ agent: "hunter", task: null, type: "cycle_finished", detail: `cycle=${options.cycleNumber} isolatedReruns=${candidates.length}` });
 }
 
+export interface HuntLoopOptions {
+  /** Floor on how often a new cycle may start, regardless of outcome: stops a near-instant failing
+   *  runner from hot-looping even before backoff kicks in. Default 1000ms, per the brief. */
+  readonly minCycleIntervalMs?: number;
+  /** Consecutive infrastructure failures (never a real test round) before the worker halts. */
+  readonly maxConsecutiveInfraFailures?: number;
+  readonly baseBackoffMs?: number;
+  readonly maxBackoffMs?: number;
+  /** Injectable for tests, so backoff/the minimum interval can be asserted without real delay. */
+  readonly sleep?: (ms: number) => Promise<void>;
+  readonly clock?: () => number;
+}
+
+const DEFAULT_MIN_CYCLE_INTERVAL_MS = 1_000;
+const DEFAULT_MAX_CONSECUTIVE_INFRA_FAILURES = 5;
+const DEFAULT_BASE_BACKOFF_MS = 1_000;
+const DEFAULT_MAX_BACKOFF_MS = 30_000;
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /**
  * Runs cycles until `shouldStop()` says to stop (checked between cycles, never mid-cycle, so a
  * deadline or budget cap takes effect at a clean boundary). `cycleNumber` starts from
  * `startCycleNumber`, which a resumed run sets to continue the seed sequence instead of repeating
  * seeds an earlier process already used.
+ *
+ * A cycle that throws InfrastructureFailureError (never a real test round — see runHunter.ts) is
+ * not retried at once: each consecutive failure backs off exponentially (capped), and once
+ * `maxConsecutiveInfraFailures` is reached in a row, the worker halts for good (a `worker_halted`
+ * event, then a thrown WorkerHaltedError) rather than hot-looping forever on a broken test runner.
+ * A single real pass between failures resets the counter. Every cycle, successful or not, is also
+ * floored at `minCycleIntervalMs` apart, so even a runner that fails near-instantly cannot spin.
  */
 export async function runHuntLoop(
   ctx: HunterContext,
   baseSeed: number,
   shouldStop: () => boolean,
   startCycleNumber = 0,
-  isolatedRerunsPerCycle?: number
+  isolatedRerunsPerCycle?: number,
+  options: HuntLoopOptions = {}
 ): Promise<number> {
+  const minCycleIntervalMs = options.minCycleIntervalMs ?? DEFAULT_MIN_CYCLE_INTERVAL_MS;
+  const maxConsecutiveInfraFailures = options.maxConsecutiveInfraFailures ?? DEFAULT_MAX_CONSECUTIVE_INFRA_FAILURES;
+  const baseBackoffMs = options.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS;
+  const maxBackoffMs = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
+  const sleep = options.sleep ?? defaultSleep;
+  const clock = options.clock ?? Date.now;
+
   let cycleNumber = startCycleNumber;
+  let consecutiveInfraFailures = 0;
   while (!shouldStop()) {
-    await runHuntCycle(ctx, { baseSeed, cycleNumber, ...(isolatedRerunsPerCycle !== undefined ? { isolatedRerunsPerCycle } : {}) });
+    const cycleStartedAt = clock();
+    try {
+      await runHuntCycle(ctx, { baseSeed, cycleNumber, ...(isolatedRerunsPerCycle !== undefined ? { isolatedRerunsPerCycle } : {}) });
+      consecutiveInfraFailures = 0;
+    } catch (error) {
+      if (!(error instanceof InfrastructureFailureError)) throw error; // a real bug: never swallowed
+      consecutiveInfraFailures += 1;
+      if (consecutiveInfraFailures >= maxConsecutiveInfraFailures) {
+        const reason = `halted after ${consecutiveInfraFailures} consecutive infrastructure failures: ${error.message}`;
+        ctx.events.write({ agent: "hunter", task: null, type: "worker_halted", detail: reason });
+        throw new WorkerHaltedError(reason);
+      }
+      const backoffMs = Math.min(baseBackoffMs * 2 ** (consecutiveInfraFailures - 1), maxBackoffMs);
+      await sleep(backoffMs);
+    }
     cycleNumber += 1;
+
+    const elapsedMs = clock() - cycleStartedAt;
+    if (elapsedMs < minCycleIntervalMs) {
+      await sleep(minCycleIntervalMs - elapsedMs);
+    }
   }
   return cycleNumber;
 }

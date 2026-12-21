@@ -19,6 +19,10 @@ export interface TestRunResult {
   /** Truncated combined stdout+stderr, for a failure's evidence (never the full raw dump). */
   readonly output: string;
   readonly durationMs: number;
+  /** The exact command line run (binary + args, or the shell command for GenericCommandAdapter): diagnostic evidence for an infrastructure failure. */
+  readonly command: string;
+  /** Stderr only (not combined with stdout), truncated the same way as `output`; lets a caller log just the last N lines on an infrastructure failure. */
+  readonly stderr: string;
 }
 
 export interface RunTestsOptions {

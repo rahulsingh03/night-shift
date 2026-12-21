@@ -91,6 +91,68 @@ describe("PestAdapter", () => {
   });
 });
 
+describe("PestAdapter.checkAvailable (startup smoke test)", () => {
+  let root: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "nightshift-pestadapter-checkavailable-"));
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  function writeVersionAwarePest(dir: string, versionExitCode: number): string {
+    const path = join(dir, "version-pest.mjs");
+    writeFileSync(
+      path,
+      [
+        "#!/usr/bin/env node",
+        "const args = process.argv.slice(2);",
+        'if (args.includes("--version")) {',
+        '  console.log("Fixture Pest 1.0.0");',
+        `  process.exit(${versionExitCode});`,
+        "}",
+        "process.exit(0);",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+    chmodSync(path, 0o755);
+    return path;
+  }
+
+  it("reports ok:true with the version output when the binary's --version exits 0", async () => {
+    const pestPath = writeVersionAwarePest(root, 0);
+    const adapter = new PestAdapter({ targetRepoPath: root, appSubdir: "backend", pestBinary: pestPath });
+
+    const check = await adapter.checkAvailable(root);
+
+    expect(check.ok).toBe(true);
+    expect(check.detail).toContain("Fixture Pest");
+  });
+
+  it("reports ok:false with the command, cwd, and exit code when --version fails", async () => {
+    const pestPath = writeVersionAwarePest(root, 1);
+    const adapter = new PestAdapter({ targetRepoPath: root, appSubdir: "backend", pestBinary: pestPath });
+
+    const check = await adapter.checkAvailable(root);
+
+    expect(check.ok).toBe(false);
+    expect(check.detail).toContain("--version");
+    expect(check.detail).toContain(root);
+    expect(check.detail).toContain("exited 1");
+  });
+
+  it("reports ok:false (a spawn error) when the binary does not exist at all", async () => {
+    const adapter = new PestAdapter({ targetRepoPath: root, appSubdir: "backend", pestBinary: join(root, "does-not-exist") });
+
+    const check = await adapter.checkAvailable(root);
+
+    expect(check.ok).toBe(false);
+  });
+});
+
 describe("PEST_CHEAT_PATTERNS.extractTestBody", () => {
   it("finds a Pest it('name', function () {...}) call by brace-balance", () => {
     const source = "<?php\nit('does a thing', function () {\n    expect(true)->toBeTrue();\n});\n";

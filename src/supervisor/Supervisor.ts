@@ -1,6 +1,7 @@
 import type { EventLog } from "../events/EventLog.js";
 import { isPastDeadline, markRunStopped, type RunRecord } from "./RunStore.js";
 import type { SpendLedger } from "./spendLedger.js";
+import { WORKER_HALTED_EXIT_CODE } from "./workerHalt.js";
 
 export type WorkerRole = "hunter" | "fixer";
 
@@ -131,6 +132,19 @@ export class Supervisor {
         type: "worker_exited",
         detail: `role=${role} code=${code ?? "null"} signal=${signal ?? "null"} clean=${clean}`,
       });
+
+      if (code === WORKER_HALTED_EXIT_CODE) {
+        // The worker itself already logged why (a "worker_halted" event, in its own agent's log
+        // lines): it gave up deliberately and must never be restarted, unlike an ordinary crash.
+        this.options.events.write({
+          agent: "supervisor",
+          task: null,
+          type: "worker_not_restarted",
+          detail: `role=${role} halted deliberately; will not be restarted`,
+        });
+        return;
+      }
+
       if (clean) {
         state.consecutiveCrashes = 0;
         this.spawnRole(role); // a worker loop that returned on its own still has more work to do

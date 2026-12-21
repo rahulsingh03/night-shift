@@ -4,6 +4,8 @@ export interface SpawnResult {
   readonly exitCode: number;
   readonly timedOut: boolean;
   readonly output: string;
+  /** Stderr only, not combined with stdout (unlike `output`), for diagnostics that must not be polluted by stdout noise. */
+  readonly stderr: string;
 }
 
 export interface SpawnWithTimeoutOptions {
@@ -22,6 +24,7 @@ export interface SpawnWithTimeoutOptions {
 export function spawnWithTimeout(command: string, args: readonly string[], options: SpawnWithTimeoutOptions): Promise<SpawnResult> {
   return new Promise((resolve) => {
     let output = "";
+    let stderr = "";
     let timedOut = false;
     let settled = false;
 
@@ -43,9 +46,18 @@ export function spawnWithTimeout(command: string, args: readonly string[], optio
       output += chunk.toString("utf8");
     });
     child.stderr?.on("data", (chunk: Buffer) => {
-      output += chunk.toString("utf8");
+      const text = chunk.toString("utf8");
+      output += text;
+      stderr += text;
     });
-    child.on("close", (code) => settle({ exitCode: code ?? -1, timedOut, output }));
-    child.on("error", (error) => settle({ exitCode: -1, timedOut, output: `${output}\n[spawn error] ${error.message}` }));
+    child.on("close", (code) => settle({ exitCode: code ?? -1, timedOut, output, stderr }));
+    child.on("error", (error) =>
+      settle({
+        exitCode: -1,
+        timedOut,
+        output: `${output}\n[spawn error] ${error.message}`,
+        stderr: `${stderr}\n[spawn error] ${error.message}`,
+      })
+    );
   });
 }

@@ -93,4 +93,10 @@ describe("GenericCommandAdapter", () => {
     expect(adapter.cheatPatterns()).toBe(GENERIC_CHEAT_PATTERNS);
     expect(GENERIC_CHEAT_PATTERNS.extractTestBody("whole file content", "anything")).toBe("whole file content");
   });
+
+  it("checkAvailable() is always ok: no universal --version concept for an arbitrary command", async () => {
+    const adapter = new GenericCommandAdapter({ testCommandTemplate: "false" }); // would fail if actually run
+    const check = await adapter.checkAvailable(dir);
+    expect(check.ok).toBe(true);
+  });
 });

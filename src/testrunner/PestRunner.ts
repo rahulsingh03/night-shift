@@ -7,6 +7,8 @@ import { spawnWithTimeout } from "./spawnWithTimeout.js";
 import type { RunTestsOptions, TestRunResult } from "./types.js";
 
 const DEFAULT_TIMEOUT_MS = 5 * 60_000;
+/** Generous but bounded: a startup smoke test must never hang the whole run waiting on a broken binary. */
+const SMOKE_TEST_TIMEOUT_MS = 15_000;
 
 export interface PestRunnerOptions {
   /** Path to the pest binary; defaults to "vendor/bin/pest" resolved against each run's cwd. */
@@ -31,17 +33,41 @@ export class PestRunner {
     const junitPath = join(junitDir, "junit.xml");
     try {
       const args = this.buildArgs(options, junitPath);
-      const binary = this.pestBinary ?? join(options.cwd, "vendor", "bin", "pest");
+      const binary = this.resolveBinary(options.cwd);
       const started = Date.now();
-      const { exitCode, timedOut, output } = await spawnWithTimeout(binary, args, {
+      const { exitCode, timedOut, output, stderr } = await spawnWithTimeout(binary, args, {
         cwd: options.cwd,
         timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       });
       const cases = this.readCases(junitPath);
-      return { exitCode, timedOut, cases, output: truncateOutput(output), durationMs: Date.now() - started };
+      return {
+        exitCode,
+        timedOut,
+        cases,
+        output: truncateOutput(output),
+        durationMs: Date.now() - started,
+        command: `${binary} ${args.join(" ")}`,
+        stderr: truncateOutput(stderr),
+      };
     } finally {
       rmSync(junitDir, { recursive: true, force: true });
     }
+  }
+
+  /**
+   * A fast startup smoke test ("pest --version") so a missing binary, wrong cwd, or broken PATH
+   * aborts the whole run with one clear message before any worker ever starts, instead of the
+   * Hunter/Fixer loop discovering it one near-instant failed round at a time.
+   */
+  async checkAvailable(cwd: string): Promise<{ readonly ok: boolean; readonly detail: string }> {
+    const binary = this.resolveBinary(cwd);
+    const { exitCode, output } = await spawnWithTimeout(binary, ["--version"], { cwd, timeoutMs: SMOKE_TEST_TIMEOUT_MS });
+    if (exitCode === 0) return { ok: true, detail: truncateOutput(output.trim(), 500) };
+    return { ok: false, detail: `"${binary} --version" in ${cwd} exited ${exitCode}: ${truncateOutput(output, 500)}` };
+  }
+
+  private resolveBinary(cwd: string): string {
+    return this.pestBinary ?? join(cwd, "vendor", "bin", "pest");
   }
 
   private buildArgs(options: RunTestsOptions, junitPath: string): string[] {

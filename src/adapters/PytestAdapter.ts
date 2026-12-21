@@ -9,6 +9,8 @@ import type { CheatPatterns, TestFrameworkAdapter, WorkerRole } from "./types.js
 
 const DEFAULT_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_PYTEST_BINARY = "pytest";
+/** Generous but bounded: a startup smoke test must never hang the whole run waiting on a broken binary. */
+const SMOKE_TEST_TIMEOUT_MS = 15_000;
 
 /**
  * Finds the body of one `def <testName>(...):` function by Python's own block rule (indentation,
@@ -111,17 +113,40 @@ export class PytestAdapter implements TestFrameworkAdapter {
     const junitPath = join(junitDir, "junit.xml");
     try {
       const args = this.buildArgs(options, junitPath);
-      const binary = this.options.pytestBinary ?? DEFAULT_PYTEST_BINARY;
+      const binary = this.resolveBinary();
       const started = Date.now();
-      const { exitCode, timedOut, output } = await spawnWithTimeout(binary, args, {
+      const { exitCode, timedOut, output, stderr } = await spawnWithTimeout(binary, args, {
         cwd: options.cwd,
         timeoutMs: options.timeoutMs ?? this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       });
       const cases = readCases(junitPath);
-      return { exitCode, timedOut, cases, output: truncateOutput(output), durationMs: Date.now() - started };
+      return {
+        exitCode,
+        timedOut,
+        cases,
+        output: truncateOutput(output),
+        durationMs: Date.now() - started,
+        command: `${binary} ${args.join(" ")}`,
+        stderr: truncateOutput(stderr),
+      };
     } finally {
       rmSync(junitDir, { recursive: true, force: true });
     }
+  }
+
+  /**
+   * A fast startup smoke test ("pytest --version") so a missing binary or wrong cwd aborts the
+   * whole run with one clear message before any worker starts.
+   */
+  async checkAvailable(appPath: string): Promise<{ readonly ok: boolean; readonly detail: string }> {
+    const binary = this.resolveBinary();
+    const { exitCode, output } = await spawnWithTimeout(binary, ["--version"], { cwd: appPath, timeoutMs: SMOKE_TEST_TIMEOUT_MS });
+    if (exitCode === 0) return { ok: true, detail: truncateOutput(output.trim(), 500) };
+    return { ok: false, detail: `"${binary} --version" in ${appPath} exited ${exitCode}: ${truncateOutput(output, 500)}` };
+  }
+
+  private resolveBinary(): string {
+    return this.options.pytestBinary ?? DEFAULT_PYTEST_BINARY;
   }
 
   private buildArgs(options: RunTestsOptions, junitPath: string): string[] {

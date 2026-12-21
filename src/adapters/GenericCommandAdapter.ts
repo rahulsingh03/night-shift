@@ -68,13 +68,21 @@ export class GenericCommandAdapter implements TestFrameworkAdapter {
       const junitPath = isAbsolute(junitPathResolved) ? junitPathResolved : join(options.cwd, junitPathResolved);
 
       const started = Date.now();
-      const { exitCode, timedOut, output } = await spawnWithTimeout(command, [], {
+      const { exitCode, timedOut, output, stderr } = await spawnWithTimeout(command, [], {
         cwd: options.cwd,
         timeoutMs: options.timeoutMs ?? this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
         shell: true,
       });
       const cases = readCases(junitPath);
-      return { exitCode, timedOut, cases, output: truncateOutput(output), durationMs: Date.now() - started };
+      return {
+        exitCode,
+        timedOut,
+        cases,
+        output: truncateOutput(output),
+        durationMs: Date.now() - started,
+        command,
+        stderr: truncateOutput(stderr),
+      };
     } finally {
       rmSync(junitDir, { recursive: true, force: true });
     }
@@ -86,6 +94,16 @@ export class GenericCommandAdapter implements TestFrameworkAdapter {
 
   cheatPatterns(): CheatPatterns {
     return GENERIC_CHEAT_PATTERNS;
+  }
+
+  /**
+   * No universal "version" flag exists for an arbitrary operator-supplied command, so there is
+   * nothing stack-neutral to probe; the operator is responsible for the command's own correctness.
+   * Always ok, rather than blocking a legitimate run on a check this adapter cannot meaningfully
+   * perform.
+   */
+  checkAvailable(_appPath: string): Promise<{ readonly ok: boolean; readonly detail: string }> {
+    return Promise.resolve({ ok: true, detail: "generic command: no startup smoke test (operator-supplied command)." });
   }
 }
 

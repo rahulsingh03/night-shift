@@ -1,14 +1,22 @@
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { EventLog } from "../events/EventLog.js";
+import { EventLog, type NightShiftEvent } from "../events/EventLog.js";
 import { QueueStore } from "../queue/QueueStore.js";
 import { PestRunner } from "../testrunner/PestRunner.js";
 import { FakeHunterAgent } from "./HunterAgent.js";
 import { HunterTallyStore } from "./HunterTallyStore.js";
 import { runHuntCycle, runHuntLoop } from "./huntLoop.js";
 import type { HunterContext } from "./runHunter.js";
+
+/** Reads one run's events.jsonl back as parsed objects, in write order. */
+function readEvents(eventsPath: string): NightShiftEvent[] {
+  return readFileSync(eventsPath, "utf8")
+    .split("\n")
+    .filter((line) => line.length > 0)
+    .map((line) => JSON.parse(line) as NightShiftEvent);
+}
 
 /**
  * A fake vendor/bin/pest whose junit.xml (and exit code) comes entirely from env vars, so each
@@ -41,6 +49,7 @@ function caseXml(name: string, classname: string, failed: boolean): string {
 
 describe("runHuntCycle / runHuntLoop", () => {
   let dir: string;
+  let eventsPath: string;
   let ctx: HunterContext;
   let queue: QueueStore;
   let tallies: HunterTallyStore;
@@ -50,13 +59,14 @@ describe("runHuntCycle / runHuntLoop", () => {
     const binary = writeFakePestBinary(dir);
     queue = new QueueStore(join(dir, "queue.sqlite"));
     tallies = new HunterTallyStore(join(dir, "tallies.sqlite"));
+    eventsPath = join(dir, "runs", "r1", "events.jsonl");
     ctx = {
       runner: new PestRunner({ pestBinary: binary }),
       cwd: dir,
       queue,
       tallies,
       agent: new FakeHunterAgent(),
-      events: new EventLog(join(dir, "runs", "r1", "events.jsonl"), "hunter"),
+      events: new EventLog(eventsPath, "hunter"),
       minRounds: 2,
       timeoutMs: 5_000,
     };
@@ -113,7 +123,8 @@ describe("runHuntCycle / runHuntLoop", () => {
         return calls > 3; // stop after 3 cycles have run
       },
       0,
-      0 // no isolated reruns: isolate the full-suite round's own bookkeeping from this assertion
+      0, // no isolated reruns: isolate the full-suite round's own bookkeeping from this assertion
+      { minCycleIntervalMs: 0 } // real cycles here are near-instant; no need for the 1s floor in a unit test
     );
 
     expect(nextCycle).toBe(3);
@@ -124,7 +135,7 @@ describe("runHuntCycle / runHuntLoop", () => {
     process.env.NIGHTSHIFT_TEST_JUNIT = `<testsuite>${caseXml("e", "FooTest", false)}</testsuite>`;
 
     let calls = 0;
-    const nextCycle = await runHuntLoop(ctx, 2000, () => (calls += 1) > 1, 10);
+    const nextCycle = await runHuntLoop(ctx, 2000, () => (calls += 1) > 1, 10, undefined, { minCycleIntervalMs: 0 });
 
     expect(nextCycle).toBe(11); // started at 10, ran one cycle
   });
@@ -133,5 +144,90 @@ describe("runHuntCycle / runHuntLoop", () => {
     const nextCycle = await runHuntLoop(ctx, 2000, () => true);
     expect(nextCycle).toBe(0);
     expect(queue.listAll()).toEqual([]);
+  });
+
+  it("floors the gap between cycles at minCycleIntervalMs, even when cycles are near-instant", async () => {
+    process.env.NIGHTSHIFT_TEST_JUNIT = `<testsuite>${caseXml("floor", "FooTest", false)}</testsuite>`;
+    process.env.NIGHTSHIFT_TEST_EXIT = "0";
+
+    const sleeps: number[] = [];
+    let calls = 0;
+    // sleep is faked (no real wait) so the assertion is on *what* the loop asked to sleep, not on
+    // real elapsed wall-clock time; minCycleIntervalMs is left at its 1000ms default on purpose.
+    await runHuntLoop(ctx, 2000, () => (calls += 1) > 2, 0, 0, {
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+
+    expect(sleeps).toHaveLength(2); // one floor-sleep per completed cycle
+    for (const ms of sleeps) expect(ms).toBeGreaterThan(900); // close to 1000ms, allowing real elapsed jitter
+  });
+
+  it(
+    "a persistently failing runner does not hot-loop: exponential backoff, then a worker_halted " +
+      "event and a halt after 5 consecutive infrastructure failures, with no round ever recorded",
+    async () => {
+      process.env.NIGHTSHIFT_TEST_JUNIT = "<testsuite></testsuite>"; // zero cases: an infrastructure failure, never a round
+      process.env.NIGHTSHIFT_TEST_EXIT = "0";
+
+      const sleeps: number[] = [];
+      await expect(
+        runHuntLoop(ctx, 2000, () => false /* would otherwise run forever */, 0, 0, {
+          minCycleIntervalMs: 0,
+          sleep: async (ms) => {
+            sleeps.push(ms);
+          },
+        })
+      ).rejects.toThrow(/halted after 5 consecutive infrastructure failures/);
+
+      // exponential backoff before each of failures 2-5; the 5th failure halts instead of sleeping again.
+      expect(sleeps).toEqual([1_000, 2_000, 4_000, 8_000]);
+
+      // an infrastructure failure is never fed to classify()'s round tally or the queue.
+      expect(queue.listAll()).toEqual([]);
+      expect(tallies.listAll()).toEqual([]);
+
+      const events = readEvents(eventsPath);
+      const infraFailures = events.filter((e) => e.type === "infrastructure_failure");
+      expect(infraFailures).toHaveLength(5); // logged once per failed cycle, never flooding beyond that
+      for (const event of infraFailures) {
+        expect(event.detail).toContain("command=");
+        expect(event.detail).toContain(`cwd=${dir}`);
+        expect(event.detail).toContain("exit=");
+      }
+      const halted = events.filter((e) => e.type === "worker_halted");
+      expect(halted).toHaveLength(1);
+      expect(halted[0]?.detail).toContain("5 consecutive infrastructure failures");
+      // never logged as an ordinary test round, which the hot loop previously did every single time
+      expect(events.some((e) => e.type === "round_finished")).toBe(false);
+    }
+  );
+
+  it("a real pass between infrastructure failures resets the consecutive-failure counter (never halts on non-consecutive failures)", async () => {
+    const sleeps: number[] = [];
+    let calls = 0;
+    const shouldStop = (): boolean => {
+      calls += 1;
+      // cycle 0: infra failure. cycle 1: a real pass (must reset the counter). cycle 2: infra
+      // failure again -- without the reset, this would be the 2nd consecutive failure of
+      // maxConsecutiveInfraFailures=2 below and halt; with the reset, it must not.
+      if (calls === 1) process.env.NIGHTSHIFT_TEST_JUNIT = "<testsuite></testsuite>";
+      else if (calls === 2) process.env.NIGHTSHIFT_TEST_JUNIT = `<testsuite>${caseXml("g", "FooTest", false)}</testsuite>`;
+      else if (calls === 3) process.env.NIGHTSHIFT_TEST_JUNIT = "<testsuite></testsuite>";
+      return calls > 3;
+    };
+
+    const nextCycle = await runHuntLoop(ctx, 2000, shouldStop, 0, 0, {
+      minCycleIntervalMs: 0,
+      maxConsecutiveInfraFailures: 2,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+
+    expect(nextCycle).toBe(3); // ran all 3 cycles; never halted
+    // each isolated failure backs off as if it were the first (1000ms), never compounding into 2000ms+
+    expect(sleeps).toEqual([1_000, 1_000]);
   });
 });

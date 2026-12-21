@@ -3,6 +3,7 @@ import { loadConfig } from "../config/env.js";
 import { runHuntLoop } from "../hunter/huntLoop.js";
 import { isPastDeadline, loadRun } from "../supervisor/RunStore.js";
 import { buildHunterResources } from "../supervisor/buildContexts.js";
+import { WORKER_HALTED_EXIT_CODE, WorkerHaltedError } from "../supervisor/workerHalt.js";
 
 /**
  * The Hunter worker process. Spawned by the supervisor with NIGHTSHIFT_RUN_ID set; reads every
@@ -38,6 +39,12 @@ async function main(): Promise<void> {
   resources.events.write({ agent: "hunter", task: null, type: "worker_ready", detail: `runId=${runId}` });
   try {
     await runHuntLoop(resources.context, Date.now(), shouldStop);
+  } catch (error) {
+    if (!(error instanceof WorkerHaltedError)) throw error;
+    // Already logged as a "worker_halted" event by runHuntLoop itself; this exit code is the only
+    // way to tell the supervisor (a separate OS process) not to restart this worker, since a normal
+    // crash and a deliberate halt are otherwise indistinguishable from the outside.
+    process.exitCode = WORKER_HALTED_EXIT_CODE;
   } finally {
     resources.events.write({ agent: "hunter", task: null, type: "worker_stopping", detail: "loop exited" });
     resources.close();

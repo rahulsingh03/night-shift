@@ -86,6 +86,10 @@ export class PestAdapter implements TestFrameworkAdapter {
     return this.runner.run(options);
   }
 
+  checkAvailable(appPath: string): Promise<{ readonly ok: boolean; readonly detail: string }> {
+    return this.runner.checkAvailable(appPath);
+  }
+
   isolationEnv(_role: WorkerRole): Record<string, string> {
     // The real per-role isolation (DB_DATABASE, REDIS_DB, CACHE_PREFIX, QUEUE_CONNECTION) is
     // computed by workspace/isolation.ts's worktreeEnv/writeEnvTesting, which predates this

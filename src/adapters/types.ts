@@ -46,6 +46,13 @@ export interface TestFrameworkAdapter extends TestRunner {
   /** Extra environment this stack's test run needs for one role's isolation (merged into its env). */
   isolationEnv(role: WorkerRole): Record<string, string>;
   cheatPatterns(): CheatPatterns;
+  /**
+   * A fast startup smoke test ("pest --version", "pytest --version", ...) run once per worktree
+   * before any worker starts, so a broken test runner (missing binary, bad PATH, wrong cwd) aborts
+   * the whole run with one clear message instead of the Hunter/Fixer loop discovering it one
+   * near-instant failed round at a time. `detail` on ok:false must be specific enough to act on.
+   */
+  checkAvailable(appPath: string): Promise<{ readonly ok: boolean; readonly detail: string }>;
 }
 
 /** A factory module for one adapter: can this repo use it, and build an instance configured for it. */

@@ -74,7 +74,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 
   const record = loadRun(config.runsRoot, runId);
   const adapter = selectConfiguredAdapter(config);
-  setupIsolatedWorkspaces({
+  const handles = setupIsolatedWorkspaces({
     targetRepoPath: config.targetRepoPath,
     workRoot: config.workRoot,
     baseCommit: record.baseCommit,
@@ -106,6 +106,18 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     type: args.resumeRunId ? "run_resumed" : "run_started",
     detail: `runId=${runId} fakeModel=${config.fakeModel} maxUsd=${config.maxUsd} deadlineAt=${record.deadlineAt}`,
   });
+
+  // Before either worker starts: a fast "is the framework even runnable here" check per worktree
+  // (e.g. "pest --version"), so a broken binary/cwd/PATH aborts the whole run with one clear
+  // message instead of the Hunter discovering it one near-instant failed round at a time.
+  for (const handle of handles) {
+    const check = await adapter.checkAvailable(handle.appPath);
+    if (!check.ok) {
+      const detail = `role=${handle.role} appPath=${handle.appPath}: ${check.detail}`;
+      events.write({ agent: "supervisor", task: null, type: "startup_smoke_test_failed", detail });
+      throw new Error(`Startup smoke test failed (${adapter.name} adapter): ${detail}`);
+    }
+  }
 
   const supervisor = new Supervisor({
     runsRoot: config.runsRoot,

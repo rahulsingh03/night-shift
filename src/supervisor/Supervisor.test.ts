@@ -7,6 +7,7 @@ import { EventLog } from "../events/EventLog.js";
 import { createRun, loadRun } from "./RunStore.js";
 import { SpendLedger } from "./spendLedger.js";
 import { Supervisor, type SupervisedProcess, type WorkerRole } from "./Supervisor.js";
+import { WORKER_HALTED_EXIT_CODE } from "./workerHalt.js";
 
 let nextFakePid = 1;
 
@@ -174,6 +175,18 @@ describe("Supervisor", () => {
     scheduler.advance(1_000);
 
     expect(supervisor.getStopReason()).toBe("budget_exhausted");
+  });
+
+  it("does not restart a worker that halted deliberately (WORKER_HALTED_EXIT_CODE), unlike an ordinary crash", async () => {
+    const supervisor = makeSupervisor({ baseBackoffMs: 10, maxBackoffMs: 10 });
+    supervisor.start();
+
+    processes.hunter[0]!.exit(WORKER_HALTED_EXIT_CODE);
+    scheduler.advance(10_000); // plenty of time for any backoff timer to have fired, if one had been scheduled
+
+    expect(processes.hunter).toHaveLength(1); // never restarted
+    expect(supervisor.getStopReason()).toBeNull(); // the run itself keeps going (e.g. fixer may still work)
+    expect(processes.fixer).toHaveLength(1); // the other role is unaffected
   });
 
   it("does not restart a worker that exits after stop() was called", async () => {

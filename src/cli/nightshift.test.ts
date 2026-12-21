@@ -34,6 +34,12 @@ function createFixtureTargetRepo(root: string, subdir = "backend", repoName = "f
       "#!/usr/bin/env node",
       'import { writeFileSync } from "node:fs";',
       "const args = process.argv.slice(2);",
+      // The startup smoke test calls "<binary> --version"; a dedicated env var lets a test force it
+      // to fail, to exercise the abort-before-any-worker-starts path without touching junit.xml.
+      'if (args.includes("--version")) {',
+      '  console.log("Fixture Pest 1.0.0");',
+      '  process.exit(Number(process.env.NIGHTSHIFT_TEST_VERSION_EXIT ?? "0"));',
+      "}",
       'const junitIdx = args.indexOf("--log-junit");',
       'writeFileSync(args[junitIdx + 1], \'<testsuite><testcase name="t" class="FooTest"/></testsuite>\', "utf8");',
       "process.exit(0);",
@@ -77,6 +83,7 @@ describe("nightshift main (real child processes, --fake-model)", () => {
       if (savedEnv[key] === undefined) delete process.env[key];
       else process.env[key] = savedEnv[key];
     }
+    delete process.env.NIGHTSHIFT_TEST_VERSION_EXIT;
     rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
   });
 
@@ -191,5 +198,34 @@ describe("nightshift main (real child processes, --fake-model)", () => {
       expect(events.some((e) => e.agent === "hunter" && e.type === "round_finished")).toBe(true);
     },
     30_000
+  );
+
+  it(
+    "aborts before any worker starts when the startup smoke test fails (a broken test-runner binary)",
+    async () => {
+      process.env.TARGET_REPO_PATH = targetRepoPath;
+      process.env.RUN_HOURS = String(12 / 3600);
+      process.env.MAX_USD = "100";
+      process.env.TARGET_APP_SUBDIR = "backend";
+      process.env.NIGHTSHIFT_RUNS_ROOT = join(root, "runs");
+      process.env.NIGHTSHIFT_WORK_ROOT = join(root, ".work");
+      process.env.NIGHTSHIFT_QUEUE_DB_PATH = join(root, "state.sqlite");
+      process.env.NIGHTSHIFT_TEST_VERSION_EXIT = "1"; // the fixture's own "pest --version" now fails
+
+      await expect(main(["--fake-model"])).rejects.toThrow(/Startup smoke test failed/);
+
+      const runsRoot = join(root, "runs");
+      const [runId] = readdirSync(runsRoot);
+      const events = readFileSync(join(runsRoot, runId!, "events.jsonl"), "utf8")
+        .split("\n")
+        .filter((line) => line.length > 0)
+        .map((line) => JSON.parse(line) as { agent: string; type: string; detail: string });
+
+      expect(events.some((e) => e.type === "startup_smoke_test_failed")).toBe(true);
+      // no worker process was ever spawned: the check runs before the supervisor is even constructed
+      expect(events.some((e) => e.type === "worker_ready")).toBe(false);
+      expect(events.some((e) => e.type === "worker_started")).toBe(false);
+    },
+    15_000
   );
 });
