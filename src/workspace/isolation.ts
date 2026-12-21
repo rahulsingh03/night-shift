@@ -1,11 +1,15 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import type { TestFrameworkAdapter } from "../adapters/types.js";
 import type { EventLog } from "../events/EventLog.js";
+import { classToFilePath, type Psr4Mapping } from "../fixer/classFilePath.js";
 import { checkoutDetached, resetWorktree } from "./gitOps.js";
 import { readDotenvFile } from "./dotenv.js";
 import { writeNightShiftPhpunitConfig } from "./phpunitConfig.js";
+
+/** The Laravel class every Drop-style app has, used by default as the vendor-isolation canary. */
+const DEFAULT_VENDOR_CANARY_CLASS = "App\\Providers\\AppServiceProvider";
 
 export type WorkerRole = "hunter" | "fixer";
 
@@ -53,6 +57,17 @@ export interface IsolationOptions {
   readonly adapter?: TestFrameworkAdapter;
   /** Logged to, one line per role (workspace_reused/workspace_created/workspace_recreated), if given. */
   readonly events?: Pick<EventLog, "write">;
+  /**
+   * Fully-qualified PHP class the startup vendor-isolation check resolves through the worktree's
+   * own generated autoload_psr4.php, to confirm the autoloader was actually regenerated for this
+   * worktree rather than still pointing at a copy's origin. Defaults to Drop's own
+   * App\Providers\AppServiceProvider; override for a target whose app root uses a different class.
+   */
+  readonly vendorCanaryClass?: string;
+  /** Test injection points for materializeVendor; production code never needs to set these. */
+  readonly vendorPlatform?: NodeJS.Platform;
+  readonly runCp?: (source: string, dest: string) => void;
+  readonly runComposer?: (args: readonly string[], cwd: string) => void;
 }
 
 /** What setupIsolatedWorkspaces did for one role's worktree; also the event `type` logged for it. */
@@ -288,20 +303,189 @@ export function writeEnvTesting(
   return envPath;
 }
 
+/** Test injection point for materializeVendor's macOS clone step; the real default below. */
+export type RunCp = (source: string, dest: string) => void;
+/** Test injection point for materializeVendor's composer install/dump-autoload steps; the real default below. */
+export type RunComposer = (args: readonly string[], cwd: string) => void;
+
+// cp -Rc: a recursive copy, cloning each file with APFS copy-on-write where the filesystem
+// supports it (macOS only). Resolved through PATH by the same reasoning as runGit above: a fixed
+// binary name with fixed/caller-built arguments, never raw user/model text.
+function defaultRunCp(source: string, dest: string): void {
+  // eslint-disable-next-line sonarjs/no-os-command-from-path
+  execFileSync("cp", ["-Rc", source, dest]);
+}
+
+// Resolved through PATH for the same reason as defaultRunCp; args are always one of this file's
+// own fixed arrays, never model/user-supplied text.
+function defaultRunComposer(args: readonly string[], cwd: string): void {
+  // eslint-disable-next-line sonarjs/no-os-command-from-path
+  execFileSync("composer", args, { cwd, stdio: "ignore" });
+}
+
+export interface MaterializeVendorOptions {
+  /** Test injection point; defaults to process.platform. */
+  readonly platform?: NodeJS.Platform;
+  readonly runCp?: RunCp;
+  readonly runComposer?: RunComposer;
+}
+
 /**
- * Symlinks the app's vendor/ directory from the target's own checkout into the worktree's app
- * directory. git worktree only brings tracked files; vendor/ is gitignored, so without this every
- * worktree would need its own `composer install` (slow, and a network install the brief reserves
- * for the operator's approval). Both worktrees are pinned to the same commit, so the same
- * composer.lock applies, and sharing the directory read-only this way is safe: neither Hunter
- * (no write tool) nor Fixer (sandboxed away from vendor/) can edit it.
+ * Gives one worktree's appPath its own real vendor/ directory -- never a symlink back into the
+ * target repo's checkout. A symlink let Hunter and Fixer read the target's own vendor/ through
+ * this worktree, and anything that resolves symlinks before writing (some package install/cache
+ * steps do) could then write into the target repo's real checkout through what looks like an
+ * isolated path. On macOS, cloning with `cp -Rc` (APFS copy-on-write) is close to free and gives a
+ * real, independent directory; everywhere else (and if the target has no vendor/ yet to clone from)
+ * a real `composer install --no-scripts` builds one from this worktree's own composer.json/
+ * composer.lock, skipping Composer's package scripts since nothing here should run arbitrary code
+ * from a lockfile. `composer dump-autoload` always runs afterward for a composer project, so the
+ * autoloader is regenerated fresh for this worktree's own path rather than trusted to still be
+ * correct after being copied or installed. Idempotent: a vendor/ that is already a real directory
+ * (not a symlink) is reused untouched; a leftover symlink from the old setup is removed first.
  */
-export function linkVendor(targetRepoPath: string, appPath: string, appSubdir: string): void {
-  const vendorLink = join(appPath, "vendor");
-  if (existsSync(vendorLink)) return;
+export function materializeVendor(
+  targetRepoPath: string,
+  appPath: string,
+  appSubdir: string,
+  options: MaterializeVendorOptions = {}
+): void {
+  const vendorPath = join(appPath, "vendor");
+  if (existsSync(vendorPath)) {
+    if (!lstatSync(vendorPath).isSymbolicLink()) return; // already a real directory; reuse as is
+    rmSync(vendorPath); // migrating from the old symlink-based setup
+  }
+
+  const platform = options.platform ?? process.platform;
+  const runCp = options.runCp ?? defaultRunCp;
+  const runComposer = options.runComposer ?? defaultRunComposer;
   const sourceVendor = join(targetRepoPath, appSubdir, "vendor");
-  if (!existsSync(sourceVendor)) return; // nothing to link yet; the caller's own composer install still runs normally
-  symlinkSync(sourceVendor, vendorLink, "dir");
+  const hasComposerJson = existsSync(join(appPath, "composer.json"));
+
+  let materialized = false;
+  if (platform === "darwin" && existsSync(sourceVendor)) {
+    runCp(sourceVendor, vendorPath);
+    materialized = true;
+  } else if (hasComposerJson) {
+    runComposer(["install", "--no-scripts", "--no-interaction"], appPath);
+    materialized = true;
+  }
+
+  if (materialized && hasComposerJson) {
+    runComposer(["dump-autoload"], appPath);
+  }
+}
+
+/**
+ * Parses vendor/composer/autoload_psr4.php (Composer's own generated PSR-4 map) into the same
+ * {@link Psr4Mapping} shape classFilePath.ts already uses, by regexing composer's fixed generated
+ * format (`'Prefix\\' => array($baseDir . '/relative/path', ...)`) rather than evaluating PHP.
+ * Returns [] if the file is missing (composer dump-autoload never ran, or this isn't a composer
+ * project at all), so a caller degrades to "no mapping found" instead of throwing.
+ */
+export function parseComposerPsr4Mappings(appPath: string): Psr4Mapping[] {
+  const autoloadPath = join(appPath, "vendor", "composer", "autoload_psr4.php");
+  if (!existsSync(autoloadPath)) return [];
+  const contents = readFileSync(autoloadPath, "utf8");
+  const mappings: Psr4Mapping[] = [];
+  const entryPattern = /'((?:\\.|[^'\\])*)'\s*=>\s*array\(([^)]*)\)/g;
+  let entryMatch: RegExpExecArray | null;
+  while ((entryMatch = entryPattern.exec(contents)) !== null) {
+    const rawPrefix = entryMatch[1] ?? "";
+    const arrayBody = entryMatch[2] ?? "";
+    const prefix = rawPrefix.replace(/\\\\/g, "\\");
+    const pathMatch = /\$baseDir\s*\.\s*'((?:\\.|[^'\\])*)'/.exec(arrayBody);
+    if (!pathMatch) continue;
+    const rawPath = pathMatch[1] ?? "";
+    const relativePath = rawPath.replace(/\\\\/g, "\\").replace(/^\//, "");
+    mappings.push({ prefix, path: relativePath });
+  }
+  return mappings;
+}
+
+export interface VendorIsolationCheck {
+  readonly ok: boolean;
+  readonly detail: string;
+}
+
+/** Throws unless `candidate`'s realpath is `root`'s realpath or somewhere underneath it. */
+function isPathInside(root: string, candidate: string): boolean {
+  const rootWithSep = root.endsWith(sep) ? root : root + sep;
+  return candidate === root || candidate.startsWith(rootWithSep);
+}
+
+/**
+ * The startup vendor-isolation check: realpath(vendor) must resolve inside this worktree (never a
+ * symlink or any other indirection pointing at the target repo's own checkout or another role's
+ * worktree), and a canary PHP class -- resolved through this worktree's own generated
+ * autoload_psr4.php, never assumed -- must resolve to a file that also lives inside this worktree.
+ * Together they catch both a leftover symlink (the first check) and a vendor/ that was copied but
+ * never had its autoloader regenerated for this path, or whose canary class is simply missing (the
+ * second), before any test ever runs. Returns a result rather than throwing, so the caller decides
+ * how to log and halt.
+ */
+export function verifyVendorIsolation(
+  worktreePath: string,
+  appPath: string,
+  canaryClass: string = DEFAULT_VENDOR_CANARY_CLASS
+): VendorIsolationCheck {
+  const vendorPath = join(appPath, "vendor");
+  if (!existsSync(vendorPath)) {
+    return { ok: false, detail: `vendor/ does not exist at "${vendorPath}".` };
+  }
+
+  let realVendor: string;
+  let realWorktree: string;
+  try {
+    realVendor = realpathSync(vendorPath);
+    realWorktree = realpathSync(worktreePath);
+  } catch (error) {
+    return { ok: false, detail: `Could not resolve real paths for the vendor isolation check: ${(error as Error).message}` };
+  }
+
+  if (!isPathInside(realWorktree, realVendor)) {
+    return {
+      ok: false,
+      detail: `vendor/ at "${vendorPath}" resolves to "${realVendor}", outside this worktree ("${realWorktree}"). Refusing to use a vendor/ shared with the target repo or another worktree.`,
+    };
+  }
+
+  const mappings = parseComposerPsr4Mappings(appPath);
+  if (mappings.length === 0) {
+    return {
+      ok: false,
+      detail: `No PSR-4 mappings found in "${join(vendorPath, "composer", "autoload_psr4.php")}"; composer dump-autoload may never have run for this worktree.`,
+    };
+  }
+
+  const relativeFile = classToFilePath(canaryClass, mappings);
+  if (!relativeFile) {
+    return { ok: false, detail: `No autoload mapping in this worktree covers the canary class "${canaryClass}".` };
+  }
+
+  const canaryPath = join(appPath, relativeFile);
+  if (!existsSync(canaryPath)) {
+    return {
+      ok: false,
+      detail: `Canary autoload check failed: "${canaryClass}" should resolve to "${canaryPath}", which does not exist.`,
+    };
+  }
+
+  let realCanary: string;
+  try {
+    realCanary = realpathSync(canaryPath);
+  } catch (error) {
+    return { ok: false, detail: `Could not resolve the real path of the canary file "${canaryPath}": ${(error as Error).message}` };
+  }
+
+  if (!isPathInside(realWorktree, realCanary)) {
+    return {
+      ok: false,
+      detail: `Canary autoload check failed: "${canaryClass}" resolves to "${realCanary}", outside this worktree ("${realWorktree}").`,
+    };
+  }
+
+  return { ok: true, detail: `vendor/ and canary class "${canaryClass}" both resolve inside "${realWorktree}".` };
 }
 
 /**
@@ -315,9 +499,16 @@ export function linkVendor(targetRepoPath: string, appPath: string, appSubdir: s
  * commit with a clean checkout (discarding any leftover scratch state), while the Fixer's worktree
  * and its `nightshift/fix-*` branch are left exactly as they are — the queue, not this module,
  * knows which task was mid-fix on it. vendor/ and .env.testing are both reused when already present
- * and correct: linkVendor() no-ops if the symlink exists, and writeEnvTesting() only rewrites when
- * its computed contents actually differ from what is on disk. One event is logged per role
- * (workspace_reused / workspace_created / workspace_recreated) when `options.events` is given.
+ * and correct: materializeVendor() no-ops on an existing real directory, and writeEnvTesting() only
+ * rewrites when its computed contents actually differ from what is on disk. One event is logged per
+ * role (workspace_reused / workspace_created / workspace_recreated) when `options.events` is given.
+ *
+ * For a composer project (appPath has its own composer.json), vendor/ is always materialized as a
+ * real directory via materializeVendor(), then verified with verifyVendorIsolation() before this
+ * function returns: a worktree that fails either check (vendor/ resolving outside itself, or its
+ * canary class not resolving inside it) throws immediately, halting setup before any worker ever
+ * starts on it, with the specific reason in the thrown error and (if `options.events` is given) a
+ * matching `vendor_isolation_check_failed` event.
  */
 export function setupIsolatedWorkspaces(options: IsolationOptions): WorktreeHandle[] {
   mkdirSync(options.workRoot, { recursive: true });
@@ -340,7 +531,19 @@ export function setupIsolatedWorkspaces(options: IsolationOptions): WorktreeHand
     const appPath = join(worktreePath, options.appSubdir);
     const env = worktreeEnv(role, options);
     writeEnvTesting(appPath, env, options);
-    linkVendor(options.targetRepoPath, appPath, options.appSubdir);
+    materializeVendor(options.targetRepoPath, appPath, options.appSubdir, {
+      ...(options.vendorPlatform !== undefined ? { platform: options.vendorPlatform } : {}),
+      ...(options.runCp ? { runCp: options.runCp } : {}),
+      ...(options.runComposer ? { runComposer: options.runComposer } : {}),
+    });
+    if (existsSync(join(appPath, "composer.json"))) {
+      const check = verifyVendorIsolation(worktreePath, appPath, options.vendorCanaryClass);
+      if (!check.ok) {
+        const detail = `role=${role} worktree=${worktreePath} appPath=${appPath}: ${check.detail}`;
+        options.events?.write({ agent: "supervisor", task: null, type: "vendor_isolation_check_failed", detail });
+        throw new Error(`Vendor isolation check failed: ${detail}`);
+      }
+    }
     const phpunitConfigPath = writeNightShiftPhpunitConfig(appPath);
     options.adapter?.setup(appPath);
     return { role, path: worktreePath, appPath, env, phpunitConfigPath, workspaceOutcome };
