@@ -1,11 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   createWorktree,
   linkVendor,
+  listWorktrees,
+  parseWorktreeListPorcelain,
   removeWorktree,
   resolvePinnedCommit,
   setupIsolatedWorkspaces,
@@ -13,6 +15,7 @@ import {
   writeEnvTesting,
   type IsolationOptions,
 } from "./isolation.js";
+import { EventLog } from "../events/EventLog.js";
 
 // Test-only helper for a fixture repo; same PATH-by-design reasoning as isolation.ts's runGit.
 function git(args: readonly string[], cwd: string): string {
@@ -186,17 +189,143 @@ describe("workspace isolation", () => {
     expect(hunterStatus).not.toContain("fixer was here");
   });
 
-  it("setupIsolatedWorkspaces is idempotent: calling it again on an existing worktree reuses it (no git error)", () => {
+  it("setupIsolatedWorkspaces is idempotent: a second call on existing worktrees reuses them (no git error)", () => {
+    const first = setupIsolatedWorkspaces(options);
+    const [hunterFirst, fixerFirst] = first;
+
+    const second = setupIsolatedWorkspaces(options);
+    const [hunterSecond, fixerSecond] = second;
+
+    expect(hunterSecond!.path).toBe(hunterFirst!.path);
+    expect(fixerSecond!.path).toBe(fixerFirst!.path);
+    expect(hunterSecond!.workspaceOutcome).toBe("workspace_reused");
+    expect(fixerSecond!.workspaceOutcome).toBe("workspace_reused");
+  });
+
+  it("case: registered and healthy -- reuses the worktree without calling `git worktree add` again", () => {
     const first = setupIsolatedWorkspaces(options);
     const [hunterFirst] = first;
-    writeFileSync(join(hunterFirst!.appPath, "left-by-earlier-attempt.txt"), "still here\n", "utf8");
+    const headBefore = git(["rev-parse", "HEAD"], hunterFirst!.path);
 
-    expect(() => setupIsolatedWorkspaces(options)).not.toThrow();
+    const registeredBefore = listWorktrees(targetRepoPath).map((w) => w.path);
+    expect(registeredBefore.some((p) => p.endsWith("/hunter"))).toBe(true);
+
     const second = setupIsolatedWorkspaces(options);
     const [hunterSecond] = second;
-    expect(hunterSecond!.path).toBe(hunterFirst!.path);
-    // the worktree was reused, not recreated: an earlier attempt's file survives.
-    expect(readFileSync(join(hunterSecond!.appPath, "left-by-earlier-attempt.txt"), "utf8")).toBe("still here\n");
+
+    expect(hunterSecond!.workspaceOutcome).toBe("workspace_reused");
+    expect(git(["rev-parse", "HEAD"], hunterSecond!.path)).toBe(headBefore);
+  });
+
+  it("case: Hunter is reused with a clean checkout, discarding leftover scratch state", () => {
+    const first = setupIsolatedWorkspaces(options);
+    const [hunterFirst] = first;
+    writeFileSync(join(hunterFirst!.path, "scratch-from-earlier-attempt.txt"), "leftover\n", "utf8");
+    expect(existsSync(join(hunterFirst!.path, "scratch-from-earlier-attempt.txt"))).toBe(true);
+
+    const second = setupIsolatedWorkspaces(options);
+    const [hunterSecond] = second;
+
+    expect(hunterSecond!.workspaceOutcome).toBe("workspace_reused");
+    // the clean checkout removed the untracked leftover file
+    expect(existsSync(join(hunterSecond!.path, "scratch-from-earlier-attempt.txt"))).toBe(false);
+  });
+
+  it("case: Fixer is reused as is, keeping its in-progress nightshift/fix-* branch and edits", () => {
+    const first = setupIsolatedWorkspaces(options);
+    const [, fixerFirst] = first;
+    git(["checkout", "-b", "nightshift/fix-some-test"], fixerFirst!.path);
+    writeFileSync(join(fixerFirst!.path, "in-progress-fix.txt"), "mid-fix edit\n", "utf8");
+
+    const second = setupIsolatedWorkspaces(options);
+    const [, fixerSecond] = second;
+
+    expect(fixerSecond!.workspaceOutcome).toBe("workspace_reused");
+    expect(git(["branch", "--show-current"], fixerSecond!.path)).toBe("nightshift/fix-some-test");
+    expect(readFileSync(join(fixerSecond!.path, "in-progress-fix.txt"), "utf8")).toBe("mid-fix edit\n");
+  });
+
+  it("case: missing -- creates a fresh worktree when nothing exists at the path yet", () => {
+    const handles = setupIsolatedWorkspaces(options);
+    for (const handle of handles) {
+      expect(handle.workspaceOutcome).toBe("workspace_created");
+    }
+  });
+
+  it("case: directory exists but isn't registered -- prunes, recreates inside workRoot, and never recreates outside it", () => {
+    const hunterPath = join(options.workRoot, "hunter");
+    mkdirSync(hunterPath, { recursive: true });
+    writeFileSync(join(hunterPath, "not-a-worktree.txt"), "plain directory, never registered\n", "utf8");
+
+    const handles = setupIsolatedWorkspaces(options);
+    const hunter = handles.find((h) => h.role === "hunter")!;
+
+    expect(hunter.workspaceOutcome).toBe("workspace_recreated");
+    expect(existsSync(join(hunter.path, "not-a-worktree.txt"))).toBe(false);
+    expect(git(["rev-parse", "HEAD"], hunter.path)).toBe(options.baseCommit);
+  });
+
+  it("case: registration is stale (worktree created then its directory deleted outside git) -- prunes and recreates", () => {
+    const first = setupIsolatedWorkspaces(options);
+    const [hunterFirst] = first;
+    // Simulate the directory vanishing without `git worktree remove` ever running (e.g. a crash
+    // mid-cleanup), leaving git's own registration stale.
+    rmSync(hunterFirst!.path, { recursive: true, force: true });
+
+    const handles = setupIsolatedWorkspaces(options);
+    const hunter = handles.find((h) => h.role === "hunter")!;
+
+    expect(hunter.workspaceOutcome).toBe("workspace_recreated");
+    expect(existsSync(join(hunter.path, ".git"))).toBe(true);
+    expect(git(["rev-parse", "HEAD"], hunter.path)).toBe(options.baseCommit);
+  });
+
+  it("logs one event per role via options.events: workspace_created on first setup, workspace_reused on the second", () => {
+    const eventsPath = join(root, "events.jsonl");
+    const events = new EventLog(eventsPath, "supervisor");
+
+    setupIsolatedWorkspaces({ ...options, events });
+    setupIsolatedWorkspaces({ ...options, events });
+
+    const lines = readFileSync(eventsPath, "utf8")
+      .split("\n")
+      .filter((line) => line.length > 0)
+      .map((line) => JSON.parse(line) as { type: string; detail: string });
+
+    const created = lines.filter((e) => e.type === "workspace_created");
+    const reused = lines.filter((e) => e.type === "workspace_reused");
+    expect(created).toHaveLength(2); // hunter + fixer, first call
+    expect(reused).toHaveLength(2); // hunter + fixer, second call
+    expect(created.some((e) => e.detail.includes("role=hunter"))).toBe(true);
+    expect(created.some((e) => e.detail.includes("role=fixer"))).toBe(true);
+  });
+
+  it("writeEnvTesting only rewrites .env.testing when its computed contents actually differ", () => {
+    const handles = setupIsolatedWorkspaces(options);
+    const [hunter] = handles;
+    const envTestingPath = join(hunter!.appPath, ".env.testing");
+    const beforeMtime = statSync(envTestingPath).mtimeMs;
+
+    // Unchanged config: the second call must not touch the file at all.
+    writeEnvTesting(hunter!.appPath, hunter!.env, options);
+    expect(statSync(envTestingPath).mtimeMs).toBe(beforeMtime);
+
+    // Changed config (a different DB port): the file must be rewritten with the new value.
+    writeEnvTesting(hunter!.appPath, hunter!.env, { ...options, dbPort: 3307 });
+    expect(readFileSync(envTestingPath, "utf8")).toContain("DB_PORT=3307");
+  });
+
+  it("parseWorktreeListPorcelain reads path/branch/detached/prunable from real git output", () => {
+    const handles = setupIsolatedWorkspaces(options);
+    const [hunter] = handles;
+    const output = git(["worktree", "list", "--porcelain"], targetRepoPath);
+    const parsed = parseWorktreeListPorcelain(output);
+
+    expect(parsed.length).toBeGreaterThanOrEqual(3); // main checkout + hunter + fixer
+    const hunterEntry = parsed.find((entry) => entry.path === hunter!.path || entry.path.endsWith("/hunter"));
+    expect(hunterEntry).toBeDefined();
+    expect(hunterEntry!.detached).toBe(true);
+    expect(hunterEntry!.prunable).toBe(false);
   });
 
   it("allows two detached worktrees at the same commit to coexist, and removes them cleanly", () => {

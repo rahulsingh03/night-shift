@@ -74,6 +74,15 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 
   const record = loadRun(config.runsRoot, runId);
   const adapter = selectConfiguredAdapter(config);
+  const events = EventLog.forRun(runId, "supervisor", { runsRoot: config.runsRoot });
+
+  events.write({
+    agent: "supervisor",
+    task: null,
+    type: args.resumeRunId ? "run_resumed" : "run_started",
+    detail: `runId=${runId} fakeModel=${config.fakeModel} maxUsd=${config.maxUsd} deadlineAt=${record.deadlineAt}`,
+  });
+
   const handles = setupIsolatedWorkspaces({
     targetRepoPath: config.targetRepoPath,
     workRoot: config.workRoot,
@@ -88,6 +97,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     redisHost: config.redisHost,
     redisPort: config.redisPort,
     adapter,
+    events,
   });
 
   const paths = runPathsFor(config, runId);
@@ -97,15 +107,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   // setup serialized in the supervisor, before either worker opens its own connection, removes the
   // race entirely; every connection after this one only ever does ordinary reads/writes.
   new QueueStore(paths.queueDbPath).close();
-  const events = EventLog.forRun(runId, "supervisor", { runsRoot: config.runsRoot });
   const spendLedger = new SpendLedger(paths.spendLedgerPath);
-
-  events.write({
-    agent: "supervisor",
-    task: null,
-    type: args.resumeRunId ? "run_resumed" : "run_started",
-    detail: `runId=${runId} fakeModel=${config.fakeModel} maxUsd=${config.maxUsd} deadlineAt=${record.deadlineAt}`,
-  });
 
   // Before either worker starts: a fast "is the framework even runnable here" check per worktree
   // (e.g. "pest --version"), so a broken binary/cwd/PATH aborts the whole run with one clear

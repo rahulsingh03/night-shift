@@ -95,22 +95,23 @@ describe("PytestAdapter.checkAvailable (startup smoke test)", () => {
   });
 
   function create_version_pytest_binary(root: string, exit_code: number): string {
-    const path = join(root, "version-pytest.py");
+    const path = join(root, "version-pytest.mjs");
     writeFileSync(
       path,
       [
-        "#!/usr/bin/env python3",
-        "import sys",
-        "args = sys.argv[1:]",
-        "if args and '--version' in args:",
-        f"  sys.stdout.write('pytest 7.0.0 fixture')",
-        "  sys.exit(exit_code)",
-        "else:",
-        "  sys.exit(0)",
+        "#!/usr/bin/env node",
+        "const args = process.argv.slice(2);",
+        "if (args.includes('--version')) {",
+        "  process.stdout.write('pytest 7.0.0 fixture');",
+        `  process.exit(${exit_code});`,
+        "} else {",
+        "  process.exit(0);",
+        "}",
+        "",
       ].join("\n"),
       "utf8"
     );
-    os.chmod(path, 0o755);
+    chmodSync(path, 0o755);
     return path;
   }
 
@@ -133,7 +134,7 @@ describe("PytestAdapter.checkAvailable (startup smoke test)", () => {
     expect(check.ok).toBe(false);
     expect(check.detail).toContain("--version");
     expect(check.detail).toContain(dir);
-    expect(check.detail).toContain("exit code 1");
+    expect(check.detail).toContain("exited 1");
   });
 
   it("reports ok:false (a spawn error) when the configured binary does not exist", async () => {

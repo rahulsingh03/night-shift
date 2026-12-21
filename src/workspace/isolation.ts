@@ -1,7 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve, sep } from "node:path";
 import type { TestFrameworkAdapter } from "../adapters/types.js";
+import type { EventLog } from "../events/EventLog.js";
+import { checkoutDetached, resetWorktree } from "./gitOps.js";
 import { readDotenvFile } from "./dotenv.js";
 import { writeNightShiftPhpunitConfig } from "./phpunitConfig.js";
 
@@ -49,7 +51,12 @@ export interface IsolationOptions {
    * reason; a non-Pest adapter with real per-worktree work should pass itself here.
    */
   readonly adapter?: TestFrameworkAdapter;
+  /** Logged to, one line per role (workspace_reused/workspace_created/workspace_recreated), if given. */
+  readonly events?: Pick<EventLog, "write">;
 }
+
+/** What setupIsolatedWorkspaces did for one role's worktree; also the event `type` logged for it. */
+export type WorkspaceOutcome = "workspace_reused" | "workspace_created" | "workspace_recreated";
 
 export interface WorktreeHandle {
   readonly role: WorkerRole;
@@ -60,6 +67,8 @@ export interface WorktreeHandle {
   readonly env: WorktreeEnv;
   /** phpunit.nightshift.xml inside appPath, or null if the target had no phpunit.xml to copy. */
   readonly phpunitConfigPath: string | null;
+  /** Whether this call reused, created, or had to recreate the worktree (see WorkspaceOutcome). */
+  readonly workspaceOutcome: WorkspaceOutcome;
 }
 
 // Resolved through PATH by design: git's install location varies by OS and package manager, and
@@ -86,6 +95,120 @@ export function createWorktree(targetRepoPath: string, worktreePath: string, com
 
 export function removeWorktree(targetRepoPath: string, worktreePath: string): void {
   runGit(["worktree", "remove", "--force", worktreePath], targetRepoPath);
+}
+
+export interface WorktreeListEntry {
+  readonly path: string;
+  readonly head: string | null;
+  readonly branch: string | null;
+  readonly detached: boolean;
+  /** git considers this worktree's administrative data stale (its directory is gone). */
+  readonly prunable: boolean;
+}
+
+/**
+ * Parses `git worktree list --porcelain` output into structured entries. Porcelain records are
+ * blank-line separated; each starts with a `worktree <path>` line, and known attribute lines
+ * (`HEAD`, `branch`, `detached`, `locked`, `prunable`) follow until the next blank line or record.
+ */
+export function parseWorktreeListPorcelain(output: string): WorktreeListEntry[] {
+  const entries: WorktreeListEntry[] = [];
+  let current: { path: string; head: string | null; branch: string | null; detached: boolean; prunable: boolean } | null = null;
+  const flush = (): void => {
+    if (current) entries.push(current);
+    current = null;
+  };
+  for (const line of output.split("\n")) {
+    if (line === "") {
+      flush();
+    } else if (line.startsWith("worktree ")) {
+      flush();
+      current = { path: line.slice("worktree ".length), head: null, branch: null, detached: false, prunable: false };
+    } else if (current && line.startsWith("HEAD ")) {
+      current.head = line.slice("HEAD ".length);
+    } else if (current && line.startsWith("branch ")) {
+      current.branch = line.slice("branch ".length);
+    } else if (current && line === "detached") {
+      current.detached = true;
+    } else if (current && (line === "prunable" || line.startsWith("prunable "))) {
+      current.prunable = true;
+    }
+  }
+  flush();
+  return entries;
+}
+
+/** Lists every worktree git knows about for targetRepoPath, parsed from its own porcelain output. */
+export function listWorktrees(targetRepoPath: string): WorktreeListEntry[] {
+  return parseWorktreeListPorcelain(runGit(["worktree", "list", "--porcelain"], targetRepoPath));
+}
+
+/** Resolves symlinks when the path exists (matching git's own realpath'd porcelain output), else just normalizes it. */
+function tryRealpath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/** Throws unless candidate resolves to root itself or somewhere underneath it. */
+function assertPathInsideRoot(root: string, candidate: string, action: string): void {
+  const normalizedRoot = tryRealpath(root);
+  const normalizedCandidate = tryRealpath(candidate);
+  const rootWithSep = normalizedRoot.endsWith(sep) ? normalizedRoot : normalizedRoot + sep;
+  if (normalizedCandidate !== normalizedRoot && !normalizedCandidate.startsWith(rootWithSep)) {
+    throw new Error(
+      `Refusing to ${action} "${candidate}" (resolves to "${normalizedCandidate}"): it is outside workRoot "${normalizedRoot}".`
+    );
+  }
+}
+
+/** True when worktreePath already looks like a real git worktree on disk (has a .git file/dir). */
+function looksLikeWorktreeDir(worktreePath: string): boolean {
+  return existsSync(join(worktreePath, ".git"));
+}
+
+/**
+ * Classifies and, if needed, repairs one role's worktree before it is used, so a restarted run
+ * (the pull-the-plug drill resumes mid-run) never calls `git worktree add` on a path git already
+ * manages, and never silently rebuilds a worktree holding a Fixer's in-progress fix:
+ *
+ * - Registered in `git worktree list` and healthy (not prunable, `.git` present on disk): reused
+ *   as is. The caller resets the Hunter's worktree to the pinned base commit separately; the
+ *   Fixer's worktree and its `nightshift/fix-*` branch are left completely alone here, because the
+ *   queue (not this module) knows whether a task is mid-fix on it.
+ * - Registered but stale (prunable), or a directory sits at the path without being registered (or
+ *   without looking like a worktree): `git worktree prune` clears git's own stale bookkeeping,
+ *   then, only once the resolved path is confirmed to be inside workRoot, the directory is removed
+ *   and a fresh worktree created at the pinned commit. Refuses (throws) instead of deleting
+ *   anything that resolves outside workRoot.
+ * - Missing entirely (no registration, no directory): a fresh worktree is created.
+ */
+function ensureRoleWorktree(options: IsolationOptions, worktreePath: string, baseCommit: string): WorkspaceOutcome {
+  const registered = listWorktrees(options.targetRepoPath);
+  const resolvedWorktreePath = tryRealpath(worktreePath);
+  const entry = registered.find((candidate) => tryRealpath(candidate.path) === resolvedWorktreePath);
+  const healthy = entry !== undefined && !entry.prunable && looksLikeWorktreeDir(worktreePath);
+
+  if (healthy) {
+    return "workspace_reused";
+  }
+
+  if (entry === undefined && !existsSync(worktreePath)) {
+    createWorktree(options.targetRepoPath, worktreePath, baseCommit);
+    return "workspace_created";
+  }
+
+  // Stale registration, or an unregistered/broken directory sitting at the path: prune git's own
+  // bookkeeping first, then only remove the directory once it is confirmed to live inside workRoot.
+  runGit(["worktree", "prune"], options.targetRepoPath);
+  if (existsSync(worktreePath)) {
+    assertPathInsideRoot(options.workRoot, worktreePath, "remove and recreate workspace");
+    rmSync(worktreePath, { recursive: true, force: true });
+  }
+  createWorktree(options.targetRepoPath, worktreePath, baseCommit);
+  return "workspace_recreated";
 }
 
 /** Builds the per-role env values. Each field is namespaced so no two roles ever share state. */
@@ -118,12 +241,10 @@ const PASSTHROUGH_ENV_KEYS = [
  * .env, then overridden with this worktree's isolated database/cache/redis/queue names and with
  * host:port values that resolve from outside the target's own Docker network.
  */
-export function writeEnvTesting(
-  appPath: string,
-  env: WorktreeEnv,
-  options: Pick<IsolationOptions, "targetRepoPath" | "appSubdir" | "dbHost" | "dbPort" | "redisHost" | "redisPort">
+function buildEnvTestingContents(
+  options: Pick<IsolationOptions, "targetRepoPath" | "appSubdir" | "dbHost" | "dbPort" | "redisHost" | "redisPort">,
+  env: WorktreeEnv
 ): string {
-  mkdirSync(appPath, { recursive: true });
   const sourceEnvPath = join(options.targetRepoPath, options.appSubdir, ".env");
   const sourceEnv = readDotenvFile(sourceEnvPath);
 
@@ -143,8 +264,27 @@ export function writeEnvTesting(
     `NIGHTSHIFT_REDIS_PREFIX=${env.redisKeyPrefix}`,
     `QUEUE_CONNECTION=${env.queueName}`
   );
+  return `${lines.join("\n")}\n`;
+}
+
+/**
+ * Idempotent: only rewrites .env.testing when its computed contents actually differ from what is
+ * already on disk, so a resumed run's second call leaves an unchanged worktree's mtime (and any
+ * tooling watching it) alone, while a config change (a new Redis/DB host or port) still takes
+ * effect immediately.
+ */
+export function writeEnvTesting(
+  appPath: string,
+  env: WorktreeEnv,
+  options: Pick<IsolationOptions, "targetRepoPath" | "appSubdir" | "dbHost" | "dbPort" | "redisHost" | "redisPort">
+): string {
+  mkdirSync(appPath, { recursive: true });
+  const contents = buildEnvTestingContents(options, env);
   const envPath = join(appPath, ".env.testing");
-  writeFileSync(envPath, `${lines.join("\n")}\n`, "utf8");
+  const existing = existsSync(envPath) ? readFileSync(envPath, "utf8") : null;
+  if (existing !== contents) {
+    writeFileSync(envPath, contents, "utf8");
+  }
   return envPath;
 }
 
@@ -164,27 +304,38 @@ export function linkVendor(targetRepoPath: string, appPath: string, appSubdir: s
   symlinkSync(sourceVendor, vendorLink, "dir");
 }
 
-/** True when worktreePath already looks like a git worktree (has a .git file/dir), so --resume skips re-creating it. */
-function isExistingWorktree(worktreePath: string): boolean {
-  return existsSync(join(worktreePath, ".git"));
-}
-
 /**
  * Sets up one isolated worktree per role, all pinned to the same base commit, each with its own
  * .env.testing and a vendor/ symlink. This is the only function the supervisor calls to prepare
  * Hunter's and Fixer's workspaces; every path and config value it returns is specific to one role.
  *
- * Idempotent by design: a worktree that already exists (a --resume of an earlier run) is reused
- * as is — its own branch/edits are left untouched — rather than recreated, since `git worktree
- * add` refuses an existing path. .env.testing and the generated phpunit config are rewritten
- * every call regardless, so a changed Redis/DB host or port takes effect on resume too.
+ * Idempotent by design, because the pull-the-plug drill restarts a run mid-flight: `ensureRoleWorktree`
+ * classifies each role's path against `git worktree list --porcelain` and reuses, recreates, or
+ * creates it (see WorkspaceOutcome). On reuse, the Hunter's worktree is reset to the pinned base
+ * commit with a clean checkout (discarding any leftover scratch state), while the Fixer's worktree
+ * and its `nightshift/fix-*` branch are left exactly as they are — the queue, not this module,
+ * knows which task was mid-fix on it. vendor/ and .env.testing are both reused when already present
+ * and correct: linkVendor() no-ops if the symlink exists, and writeEnvTesting() only rewrites when
+ * its computed contents actually differ from what is on disk. One event is logged per role
+ * (workspace_reused / workspace_created / workspace_recreated) when `options.events` is given.
  */
 export function setupIsolatedWorkspaces(options: IsolationOptions): WorktreeHandle[] {
   mkdirSync(options.workRoot, { recursive: true });
   return WORKER_ROLES.map((role) => {
     const worktreePath = join(options.workRoot, role);
-    if (!isExistingWorktree(worktreePath)) {
-      createWorktree(options.targetRepoPath, worktreePath, options.baseCommit);
+    const workspaceOutcome = ensureRoleWorktree(options, worktreePath, options.baseCommit);
+    options.events?.write({
+      agent: "supervisor",
+      task: null,
+      type: workspaceOutcome,
+      detail: `role=${role} path=${worktreePath}`,
+    });
+    if (role === "hunter" && workspaceOutcome === "workspace_reused") {
+      // Clean checkout at the pinned base commit: the Hunter never commits anything of its own, so
+      // any leftover scratch state from an earlier attempt (or process) is discarded, not carried
+      // forward. The Fixer is deliberately never touched this way; see ensureRoleWorktree's doc.
+      resetWorktree(worktreePath);
+      checkoutDetached(worktreePath, options.baseCommit);
     }
     const appPath = join(worktreePath, options.appSubdir);
     const env = worktreeEnv(role, options);
@@ -192,6 +343,6 @@ export function setupIsolatedWorkspaces(options: IsolationOptions): WorktreeHand
     linkVendor(options.targetRepoPath, appPath, options.appSubdir);
     const phpunitConfigPath = writeNightShiftPhpunitConfig(appPath);
     options.adapter?.setup(appPath);
-    return { role, path: worktreePath, appPath, env, phpunitConfigPath };
+    return { role, path: worktreePath, appPath, env, phpunitConfigPath, workspaceOutcome };
   });
 }
