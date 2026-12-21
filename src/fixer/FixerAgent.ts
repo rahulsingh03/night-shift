@@ -21,7 +21,7 @@ export interface FixerAgent {
 /**
  * The --fake-model stand-in: does nothing at all. Used for the pull-the-plug test and any
  * `--fake-model` run where the point is to exercise claim/branch/verify/retry bookkeeping without
- * spending money or needing a model that can actually write working PHP. The Verifier will
+ * spending money or needing a model that can actually write working code for the target project. The Verifier will
  * naturally reject an unchanged file as still-flaky, which is the correct, honest outcome for a
  * fake run: it proves the pipeline's control flow, not that any code got fixed.
  */
@@ -67,12 +67,12 @@ export class RealFixerAgent implements FixerAgent {
     const getTask = createGetTaskTool(this.options.store);
 
     const instructions = [
-      "You are the Night Shift Fixer. You have been given one flaky test to fix, and nothing else.",
-      "Read the failing test and the code it exercises with read_file. Make the smallest change that",
-      "removes the flakiness without weakening the test: never delete or skip the test, never remove",
-      "an assertion, never add a sleep() or a retry to mask the problem instead of fixing its cause.",
-      "Use run_tests as often as you like to check your work. When you believe the test passes",
-      "reliably, stop: a separate verifier will run it many more times before trusting it.",
+      "You are the Night Shift Fixer. You have been given one flaky test in the target project to fix,",
+      "and nothing else. Read the failing test and the code it exercises with read_file. Make the",
+      "smallest change that removes the flakiness without weakening the test: never delete or skip the",
+      "test, never remove an assertion, never add a sleep/delay or a retry to mask the problem instead",
+      "of fixing its cause. Use run_tests as often as you like to check your work. When you believe the",
+      "test passes reliably, stop: a separate verifier will run it many more times before trusting it.",
     ].join(" ");
 
     const prompt = [

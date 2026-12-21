@@ -1,4 +1,4 @@
-import type { PestRunner } from "../testrunner/PestRunner.js";
+import type { CheatPatterns, TestRunner } from "../adapters/types.js";
 import { testId as buildTestId } from "../testrunner/junit.js";
 import type { DiffGuardRejection } from "./diffGuard.js";
 import { checkDiffGuard } from "./diffGuard.js";
@@ -20,7 +20,8 @@ export interface VerifierResult {
 }
 
 export interface VerifierOptions {
-  readonly runner: PestRunner;
+  /** The target project's TestFrameworkAdapter (the Verifier only ever needs its run() capability). */
+  readonly runner: TestRunner;
   /** The Fixer worktree's appPath: every run_tests call the Verifier makes is scoped to it. */
   readonly cwd: string;
   readonly isolatedRuns?: number;
@@ -28,6 +29,8 @@ export interface VerifierOptions {
   readonly timeoutMs?: number;
   /** Seeds for the full-suite random-order runs; defaults to a fixed, reproducible sequence. */
   readonly fullSuiteSeedBase?: number;
+  /** The adapter's cheat-detection syntax for the diff guard; omit to keep Pest's own default. */
+  readonly cheatPatterns?: CheatPatterns;
 }
 
 const DEFAULT_ISOLATED_RUNS = 50;
@@ -51,7 +54,7 @@ export class Verifier {
     const separatorIndex = testIdValue.lastIndexOf("::");
     const testName = separatorIndex === -1 ? testIdValue : testIdValue.slice(separatorIndex + 2);
 
-    const diffGuard = checkDiffGuard(beforeSource, afterSource, testName);
+    const diffGuard = checkDiffGuard(beforeSource, afterSource, testName, this.options.cheatPatterns);
     if (!diffGuard.ok) {
       return {
         ok: false,

@@ -1,9 +1,9 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import type { CheatPatterns, TestRunner } from "../adapters/types.js";
 import type { EventLog } from "../events/EventLog.js";
 import type { QueueStore } from "../queue/QueueStore.js";
 import type { TaskRecord } from "../queue/types.js";
-import type { PestRunner } from "../testrunner/PestRunner.js";
 import { Verifier } from "../verifier/Verifier.js";
 import { abandonFixAttempt, commitAll, createFixBranch } from "../workspace/gitOps.js";
 import { classToFilePath, DEFAULT_PSR4_MAPPINGS, type Psr4Mapping } from "./classFilePath.js";
@@ -14,18 +14,21 @@ export const MAX_FIX_ATTEMPTS = 3;
 export interface FixerContext {
   /** The Fixer worktree root (the git worktree itself; branches are created here). */
   readonly worktreePath: string;
-  /** The Fixer worktree's appPath: composer.json/phpunit.xml/tests live here. */
+  /** The Fixer worktree's appPath: the target project's own root (composer.json/tests/etc.) lives here. */
   readonly appPath: string;
   readonly appSubdir: string;
   readonly baseCommit: string;
   readonly queue: QueueStore;
-  readonly runner: PestRunner;
+  /** The target project's TestFrameworkAdapter (Fixer and the Verifier it drives only need run()). */
+  readonly runner: TestRunner;
   readonly agent: FixerAgent;
   readonly events: EventLog;
   readonly workerId: string;
   readonly leaseMs: number;
   readonly timeoutMs?: number;
   readonly psr4Mappings?: readonly Psr4Mapping[];
+  /** The adapter's own cheat-detection syntax for the Verifier's diff guard; defaults to Pest's. */
+  readonly cheatPatterns?: CheatPatterns;
   readonly verifierOptions?: { readonly isolatedRuns?: number; readonly fullSuiteRuns?: number };
 }
 
@@ -82,6 +85,7 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
     runner: ctx.runner,
     cwd: ctx.appPath,
     ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
+    ...(ctx.cheatPatterns ? { cheatPatterns: ctx.cheatPatterns } : {}),
     ...(ctx.verifierOptions?.isolatedRuns !== undefined ? { isolatedRuns: ctx.verifierOptions.isolatedRuns } : {}),
     ...(ctx.verifierOptions?.fullSuiteRuns !== undefined ? { fullSuiteRuns: ctx.verifierOptions.fullSuiteRuns } : {}),
   });

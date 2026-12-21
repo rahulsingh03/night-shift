@@ -1,5 +1,5 @@
+import type { TestRunner } from "../adapters/types.js";
 import type { EventLog } from "../events/EventLog.js";
-import { PestRunner } from "../testrunner/PestRunner.js";
 import { testId as buildTestId } from "../testrunner/junit.js";
 import type { TestCaseResult } from "../testrunner/types.js";
 import { QueueStore } from "../queue/QueueStore.js";
@@ -9,8 +9,9 @@ import { HunterTallyStore } from "./HunterTallyStore.js";
 import type { HunterAgent } from "./HunterAgent.js";
 
 export interface HunterContext {
-  readonly runner: PestRunner;
-  /** The Hunter worktree's appPath (composer root): every run_tests call here is scoped to it. */
+  /** The target project's TestFrameworkAdapter (Hunter only ever needs its run() capability). */
+  readonly runner: TestRunner;
+  /** The Hunter worktree's appPath (the target project's own root inside it): every run_tests call here is scoped to it. */
   readonly cwd: string;
   readonly queue: QueueStore;
   readonly tallies: HunterTallyStore;
@@ -187,7 +188,7 @@ export function selectIsolatedRerunCandidates(
     .map((tally) => tally.testId);
 }
 
-/** Builds a PHPUnit --filter argument for one test id ("Class::name"), escaping regex metacharacters in the name. */
+/** Builds a `filter` argument for one test id ("Class::name"), escaping regex metacharacters in the name. */
 export function filterForTestId(testIdValue: string): string {
   const separatorIndex = testIdValue.lastIndexOf("::");
   const name = separatorIndex === -1 ? testIdValue : testIdValue.slice(separatorIndex + 2);

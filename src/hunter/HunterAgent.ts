@@ -99,7 +99,7 @@ export class RealHunterAgent implements HunterAgent {
 
     const instructions = [
       "You are the Night Shift Hunter's flakiness analyst.",
-      "A test has already been confirmed flaky by repeated runs. Your only job is to classify why.",
+      "A test in the target project has already been confirmed flaky by repeated runs. Your only job is to classify why.",
       "Read the evidence below, optionally use read_file to inspect the test's source, then call",
       "queue_recordHypothesis exactly once with your category and notes. Categories: time, order,",
       "race, randomness, external_service, unknown. Cite the specific evidence in notes.",

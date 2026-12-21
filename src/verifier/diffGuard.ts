@@ -1,3 +1,6 @@
+import { PEST_CHEAT_PATTERNS } from "../adapters/PestAdapter.js";
+import type { CheatPatterns } from "../adapters/types.js";
+
 export type DiffGuardRejection =
   | "test_removed"
   | "test_skipped"
@@ -10,49 +13,29 @@ export interface DiffGuardResult {
   readonly detail?: string;
 }
 
-/**
- * Extracts the body of one Pest `it('<name>', function () { ... });` call (or the PHPUnit
- * `function test_name()` / `function it_...()` equivalent), by counting braces from the opening
- * `{` that follows the call, so nested closures inside the body do not end the match early. Named
- * capture only on the opening line; the body itself is taken by brace-balance, not by regex.
- */
-function extractTestBody(source: string, testName: string): string | null {
-  const escapedName = testName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const pestCallPattern = new RegExp(`it\\(\\s*(['"])${escapedName}\\1`);
-  const match = pestCallPattern.exec(source);
-  if (!match) return null;
-
-  const braceOpen = source.indexOf("{", match.index);
-  if (braceOpen === -1) return null;
-
-  let depth = 0;
-  for (let i = braceOpen; i < source.length; i += 1) {
-    if (source[i] === "{") depth += 1;
-    else if (source[i] === "}") {
-      depth -= 1;
-      if (depth === 0) return source.slice(braceOpen, i + 1);
-    }
-  }
-  return null; // unbalanced braces; treat as not found rather than guessing
-}
-
 function countMatches(text: string, pattern: RegExp): number {
   return text.match(new RegExp(pattern, pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`))?.length ?? 0;
 }
 
-const ASSERTION_PATTERN = /\bexpect\s*\(|->assert[A-Za-z]*\s*\(|\bassert[A-Za-z]*\s*\(/g;
-const SLEEP_OR_RETRY_PATTERN = /\busleep\s*\(|\bsleep\s*\(|->retry\s*\(|\bretry\s*\(/g;
-const SKIP_PATTERN = /->skip\s*\(|markTestSkipped|markTestIncomplete/;
-
 /**
  * Plain-code guard the Verifier runs on a candidate fix before trusting its green test run, per
  * the brief: reject a diff that only skips or deletes the test, removes assertions, or adds
- * sleeps/retries to make a flaky test "pass" by hiding it rather than fixing it. Limits: this is a
- * textual heuristic over one named test() call, not a PHP parser — a fix that restructures the test
- * body heavily (renaming it, splitting it into a dataset) can evade or false-positive here, which
- * is why the brief's 50x + 10x pass requirement is the primary gate and this is a second check.
+ * sleeps/retries to make a flaky test "pass" by hiding it rather than fixing it. `patterns` comes
+ * from the target project's TestFrameworkAdapter (defaulting to Pest's own syntax, Drop's own
+ * stack, so every call site and test that predates adapters keeps its exact prior behavior).
+ * Limits: this is a textual heuristic over one named test's body, not a real parser for any
+ * language — a fix that restructures the test heavily (renaming it, splitting it into a dataset)
+ * can evade or false-positive here, which is why the brief's 50x + 10x pass requirement is the
+ * primary gate and this is a second check.
  */
-export function checkDiffGuard(beforeSource: string, afterSource: string, testName: string): DiffGuardResult {
+export function checkDiffGuard(
+  beforeSource: string,
+  afterSource: string,
+  testName: string,
+  patterns: CheatPatterns = PEST_CHEAT_PATTERNS
+): DiffGuardResult {
+  const { extractTestBody, skipPattern: SKIP_PATTERN, assertionPattern: ASSERTION_PATTERN, sleepOrRetryPattern: SLEEP_OR_RETRY_PATTERN } =
+    patterns;
   const beforeBody = extractTestBody(beforeSource, testName);
   const afterBody = extractTestBody(afterSource, testName);
 

@@ -33,6 +33,26 @@ describe("loadConfig", () => {
     expect(config.runsRoot).toBe("runs");
     expect(config.workRoot).toBe(".work");
     expect(config.maxTokensPerTask).toBe(200_000);
+    expect(config.targetAdapter).toBe("auto");
+    expect(config.targetTestCommand).toBeUndefined();
+    expect(config.targetJunitPath).toBeUndefined();
+  });
+
+  it("accepts a TARGET_ADAPTER override, and TARGET_TEST_COMMAND/TARGET_JUNIT_PATH for generic", () => {
+    const config = loadConfig({
+      ...BASE_ENV,
+      TARGET_ADAPTER: "generic",
+      TARGET_TEST_COMMAND: "npm test -- --junit {junitPath}",
+      TARGET_JUNIT_PATH: "build/junit.xml",
+    });
+    expect(config.targetAdapter).toBe("generic");
+    expect(config.targetTestCommand).toBe("npm test -- --junit {junitPath}");
+    expect(config.targetJunitPath).toBe("build/junit.xml");
+  });
+
+  it("rejects an unrecognized TARGET_ADAPTER", () => {
+    expect(() => loadConfig({ ...BASE_ENV, TARGET_ADAPTER: "dotnet" })).toThrow(NightShiftConfigError);
+    expect(() => loadConfig({ ...BASE_ENV, TARGET_ADAPTER: "dotnet" })).toThrow(/TARGET_ADAPTER/);
   });
 
   it("accepts a custom per-task token cap", () => {

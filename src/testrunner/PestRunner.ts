@@ -1,59 +1,16 @@
-import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseJUnitXml } from "./junit.js";
+import { truncateOutput } from "./outputTruncation.js";
+import { spawnWithTimeout } from "./spawnWithTimeout.js";
 import type { RunTestsOptions, TestRunResult } from "./types.js";
 
 const DEFAULT_TIMEOUT_MS = 5 * 60_000;
-/** The brief's rule: never put full suite output in a prompt. 20 KB, keeping the tail (the error). */
-const MAX_OUTPUT_CHARS = 20_000;
-
-function truncateOutput(text: string): string {
-  if (text.length <= MAX_OUTPUT_CHARS) return text;
-  return `… [truncated; showing the last ${MAX_OUTPUT_CHARS} of ${text.length} chars]\n${text.slice(-MAX_OUTPUT_CHARS)}`;
-}
 
 export interface PestRunnerOptions {
   /** Path to the pest binary; defaults to "vendor/bin/pest" resolved against each run's cwd. */
   readonly pestBinary?: string;
-}
-
-interface SpawnResult {
-  readonly exitCode: number;
-  readonly timedOut: boolean;
-  readonly output: string;
-}
-
-function spawnWithTimeout(command: string, args: readonly string[], cwd: string, timeoutMs: number): Promise<SpawnResult> {
-  return new Promise((resolve) => {
-    let output = "";
-    let timedOut = false;
-    let settled = false;
-
-    const child = spawn(command, args, { cwd });
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill("SIGKILL");
-    }, timeoutMs);
-    timer.unref();
-
-    const settle = (result: SpawnResult): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(result);
-    };
-
-    child.stdout?.on("data", (chunk: Buffer) => {
-      output += chunk.toString("utf8");
-    });
-    child.stderr?.on("data", (chunk: Buffer) => {
-      output += chunk.toString("utf8");
-    });
-    child.on("close", (code) => settle({ exitCode: code ?? -1, timedOut, output }));
-    child.on("error", (error) => settle({ exitCode: -1, timedOut, output: `${output}\n[spawn error] ${error.message}` }));
-  });
 }
 
 /**
@@ -76,12 +33,10 @@ export class PestRunner {
       const args = this.buildArgs(options, junitPath);
       const binary = this.pestBinary ?? join(options.cwd, "vendor", "bin", "pest");
       const started = Date.now();
-      const { exitCode, timedOut, output } = await spawnWithTimeout(
-        binary,
-        args,
-        options.cwd,
-        options.timeoutMs ?? DEFAULT_TIMEOUT_MS
-      );
+      const { exitCode, timedOut, output } = await spawnWithTimeout(binary, args, {
+        cwd: options.cwd,
+        timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      });
       const cases = this.readCases(junitPath);
       return { exitCode, timedOut, cases, output: truncateOutput(output), durationMs: Date.now() - started };
     } finally {

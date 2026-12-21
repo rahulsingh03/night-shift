@@ -1,0 +1,51 @@
+import { spawn } from "node:child_process";
+
+export interface SpawnResult {
+  readonly exitCode: number;
+  readonly timedOut: boolean;
+  readonly output: string;
+}
+
+export interface SpawnWithTimeoutOptions {
+  readonly cwd: string;
+  readonly timeoutMs: number;
+  /** Run `command` through a shell (sh -c), so a user-supplied command template can use pipes/flags freely. */
+  readonly shell?: boolean;
+}
+
+/**
+ * Runs one command with a hard timeout (SIGKILL on expiry, per the brief's "a timeout on every
+ * external command" rule), collecting combined stdout+stderr. Shared by every test-framework
+ * adapter so a timeout, a spawn failure, and output collection all behave identically regardless of
+ * which stack's test runner is being driven.
+ */
+export function spawnWithTimeout(command: string, args: readonly string[], options: SpawnWithTimeoutOptions): Promise<SpawnResult> {
+  return new Promise((resolve) => {
+    let output = "";
+    let timedOut = false;
+    let settled = false;
+
+    const child = spawn(command, args, { cwd: options.cwd, ...(options.shell ? { shell: true } : {}) });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGKILL");
+    }, options.timeoutMs);
+    timer.unref();
+
+    const settle = (result: SpawnResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      output += chunk.toString("utf8");
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      output += chunk.toString("utf8");
+    });
+    child.on("close", (code) => settle({ exitCode: code ?? -1, timedOut, output }));
+    child.on("error", (error) => settle({ exitCode: -1, timedOut, output: `${output}\n[spawn error] ${error.message}` }));
+  });
+}

@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import type { TestFrameworkAdapter } from "../adapters/types.js";
 import { readDotenvFile } from "./dotenv.js";
 import { writeNightShiftPhpunitConfig } from "./phpunitConfig.js";
 
@@ -40,6 +41,14 @@ export interface IsolationOptions {
   readonly dbPort: number;
   readonly redisHost: string;
   readonly redisPort: number;
+  /**
+   * The target's selected TestFrameworkAdapter, for its own per-worktree setup() beyond the
+   * Pest-specific vendor/ symlink and phpunit.nightshift.xml generation this function already does
+   * unconditionally below (kept unconditional for backward compatibility with every caller that
+   * predates the adapter interface). Omit for Pest/Drop, whose setup() is a no-op for exactly that
+   * reason; a non-Pest adapter with real per-worktree work should pass itself here.
+   */
+  readonly adapter?: TestFrameworkAdapter;
 }
 
 export interface WorktreeHandle {
@@ -182,6 +191,7 @@ export function setupIsolatedWorkspaces(options: IsolationOptions): WorktreeHand
     writeEnvTesting(appPath, env, options);
     linkVendor(options.targetRepoPath, appPath, options.appSubdir);
     const phpunitConfigPath = writeNightShiftPhpunitConfig(appPath);
+    options.adapter?.setup(appPath);
     return { role, path: worktreePath, appPath, env, phpunitConfigPath };
   });
 }

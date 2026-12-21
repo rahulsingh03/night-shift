@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { PYTEST_CHEAT_PATTERNS } from "../adapters/PytestAdapter.js";
 import { checkDiffGuard } from "./diffGuard.js";
 
 const BEFORE = `<?php
@@ -78,5 +79,27 @@ describe("checkDiffGuard", () => {
     const after = beforeWithSleep.replace("Expired]);", "Expired, 'x' => 1]);");
     const result = checkDiffGuard(beforeWithSleep, after, TEST_NAME);
     expect(result.ok).toBe(true);
+  });
+
+  it("is adapter-aware: a non-default `patterns` argument drives it with a different stack's syntax (pytest)", () => {
+    const before = ["def test_adds_up():", "    a = 1", "    b = 2", "    assert a + b == 3"].join("\n");
+
+    const removedAssertion = "def test_adds_up():\n    a = 1\n    b = 2\n";
+    expect(checkDiffGuard(before, removedAssertion, "test_adds_up", PYTEST_CHEAT_PATTERNS).rejection).toBe(
+      "assertions_removed"
+    );
+
+    const addedSleep = `${before}\n    time.sleep(2)\n`;
+    expect(checkDiffGuard(before, addedSleep, "test_adds_up", PYTEST_CHEAT_PATTERNS).rejection).toBe(
+      "sleep_or_retry_added"
+    );
+
+    const skipped = "@pytest.mark.skip\ndef test_adds_up():\n    pass\n";
+    expect(checkDiffGuard(before, skipped, "test_adds_up", PYTEST_CHEAT_PATTERNS).rejection).toBe("test_skipped");
+
+    const fixedProperly = ["def test_adds_up():", "    a = 1", "    b = 2", "    assert a + b == 3", "    assert True"].join(
+      "\n"
+    );
+    expect(checkDiffGuard(before, fixedProperly, "test_adds_up", PYTEST_CHEAT_PATTERNS)).toEqual({ ok: true });
   });
 });

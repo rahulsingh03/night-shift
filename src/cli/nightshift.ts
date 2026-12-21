@@ -7,6 +7,7 @@ import { loadConfig } from "../config/env.js";
 import { EventLog } from "../events/EventLog.js";
 import { Supervisor, type WorkerRole } from "../supervisor/Supervisor.js";
 import { createRun, generateRunId, loadRun, runExists } from "../supervisor/RunStore.js";
+import { selectConfiguredAdapter } from "../supervisor/buildContexts.js";
 import { SpendLedger } from "../supervisor/spendLedger.js";
 import { runPathsFor } from "../supervisor/paths.js";
 import { resolvePinnedCommit, setupIsolatedWorkspaces } from "../workspace/isolation.js";
@@ -72,6 +73,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   }
 
   const record = loadRun(config.runsRoot, runId);
+  const adapter = selectConfiguredAdapter(config);
   setupIsolatedWorkspaces({
     targetRepoPath: config.targetRepoPath,
     workRoot: config.workRoot,
@@ -85,6 +87,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     dbPort: config.dbPort,
     redisHost: config.redisHost,
     redisPort: config.redisPort,
+    adapter,
   });
 
   const paths = runPathsFor(config, runId);

@@ -1,9 +1,12 @@
 # Night Shift: Flaky Test Hunter
 
 An unattended team of [Omega](https://github.com/future-agi/omega) agents that spends a long
-night working on a separate Laravel repo (**Drop**, named by `TARGET_REPO_PATH`): hunting flaky
-tests, confirming them with repeated runs, fixing them, proving every fix with code (never with
-the model's own say-so), and leaving a timestamped, append-only run log.
+night working on a separate target repo (named by `TARGET_REPO_PATH`): hunting flaky tests,
+confirming them with repeated runs, fixing them, proving every fix with code (never with the
+model's own say-so), and leaving a timestamped, append-only run log. The target's stack is a
+configuration choice (`TARGET_ADAPTER`, see below), not a code change: **Drop** (Laravel/Pest) is
+the first supported target and the one every milestone below was built and tested against, with a
+pytest adapter and a generic-command adapter for any other stack (see `src/adapters/`).
 
 This repo is independent of the target repo. Night Shift never edits Drop's main checkout or its
 `.env`; all work happens in isolated `git worktree`s under `.work/<role>`.
@@ -43,7 +46,8 @@ writer of the task table), and `spend.jsonl` (the cross-process spend ledger).
 | `src/workspace/isolation.ts` | Creates one `git worktree` per role, pinned to the same base commit, each with its own `.env.testing`, a generated `phpunit.nightshift.xml` (strips the target's own hardcoded DB/Redis overrides so isolation actually takes effect), and a `vendor/` symlink back to the target (no per-worktree `composer install`). Idempotent: a `--resume` reuses an existing worktree instead of recreating it. |
 | `src/config/env.ts` | Reads every setting from the environment. Nothing is hardcoded. |
 | **M2 — Hunter** | |
-| `src/testrunner/PestRunner.ts`, `junit.ts` | Runs the target's test suite (random order, or one test by filter) with a timeout on every call, and parses PHPUnit's own `--log-junit` XML rather than its colored terminal text. |
+| `src/testrunner/PestRunner.ts`, `junit.ts` | Runs the target's test suite (random order, or one test by filter) with a timeout on every call, and parses PHPUnit's own `--log-junit` XML rather than its colored terminal text; `junit.ts`'s parser is plain JUnit XML, so every adapter below reuses it unchanged. |
+| **Stack adapters** (`src/adapters/`) | `TestFrameworkAdapter`: `detect`, `setup`, `run` (returning per-test results), `isolationEnv`, `cheatPatterns`. Hunter, Fixer and the Verifier depend only on this interface, never on one stack's runner directly. `PestAdapter` wraps `PestRunner` (Drop's own stack); `PytestAdapter` runs `pytest --junitxml=...` (Hunter/Verifier work end-to-end; the Fixer's PSR-4 file lookup is still PHP-specific, so fixing a confirmed-flaky Python test currently reports `no_source_file`); `GenericCommandAdapter` runs an operator-supplied shell command template (`TARGET_TEST_COMMAND`) and reads back JUnit XML it wrote. `selectAdapter.ts` picks one from `TARGET_ADAPTER` (`auto` detects Pest, then pytest, then — only if configured — generic). |
 | `src/hunter/classify.ts` | The brief's plain-code rule: 10+ rounds, at least one pass and one fail -> flaky; all-fail -> broken (report only); all-pass -> ignore. |
 | `src/hunter/HunterTallyStore.ts` | Durable per-test pass/fail counts and a bounded sample of failure messages, kept outside the task table so `QueueStore` stays its only writer. |
 | `src/hunter/HunterAgent.ts` | The LLM step: after a test is confirmed flaky, reads the evidence and writes a hypothesis (category + notes). `RealHunterAgent` calls a real model through Omega's `runAgent`, offered `read_file`, `run_tests` (both sandboxed to Hunter's own worktree) and the one `queue_recordHypothesis` tool — Hunter has no write tool at all. `FakeHunterAgent` is the `--fake-model` stand-in. |
@@ -91,6 +95,11 @@ writer of the task table), and `spend.jsonl` (the cross-process spend ledger).
   crosses it), documented as such rather than overclaimed as Omega's own pre-call hard budget.
 - **One JSONL line per event, not a database table, for the run log.** It stays readable (`tail
   -f`) and durable even if the process is killed mid-write.
+- **Hunter/Fixer/Verifier depend on a narrow `run()`-shaped slice of the adapter, not the whole
+  `TestFrameworkAdapter`.** They claim, classify and verify tasks; they never detect a stack or
+  prepare a worktree (that happens once, earlier, via `setup()`). This also means every pre-adapter
+  test that constructs a bare `PestRunner` and passes it where a `runner:` was expected still
+  typechecks unchanged — `PestRunner` already satisfies `run()` structurally.
 
 ## Environment variables
 
@@ -106,6 +115,9 @@ the four isolation prefixes). Additional settings, all with safe defaults in `sr
 | `NIGHTSHIFT_WORK_ROOT` | `.work` | Directory holding `.work/hunter` and `.work/fixer`. |
 | `NIGHTSHIFT_QUEUE_DB_PATH` | `.omega-state/nightshift.sqlite` | Unused since M4 (the queue lives under `runs/<run-id>/queue.sqlite`, shared per run); kept for forward compatibility. |
 | `NIGHTSHIFT_FAKE_MODEL` | unset | `1` makes every agent decision stubbed (`FakeHunterAgent`/`FakeFixerAgent`), with no model call and no spend. Same effect as the `--fake-model` CLI flag. |
+| `TARGET_ADAPTER` | `auto` | `pest`, `pytest`, or `generic`; `auto` detects Pest/PHPUnit, then pytest, then (only if `TARGET_TEST_COMMAND` is set) the generic command adapter, else a named config error rather than a silent guess. |
+| `TARGET_TEST_COMMAND` | unset | Required for `TARGET_ADAPTER=generic`: a shell command template. `{filter}` and `{seed}` are substituted (blank when not given); run through a shell, so flags/pipes/env references work as written. |
+| `TARGET_JUNIT_PATH` | `{junitPath}` | Where that command writes JUnit XML. The default is a fresh temp path substituted into both templates; set this instead if the command always writes to a fixed location of its own. |
 
 ## Safety
 

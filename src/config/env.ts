@@ -7,7 +7,7 @@
 export interface NightShiftConfig {
   /** Provider-prefixed model id, e.g. "openai:gpt-4o-mini". Required outside --fake-model runs. */
   readonly omegaModel: string | undefined;
-  /** Absolute path to the target Laravel repo (Drop) this run hunts and fixes flaky tests in. */
+  /** Absolute path to the target repo (Drop is the first supported target) this run hunts and fixes flaky tests in. */
   readonly targetRepoPath: string;
   /**
    * Subdirectory of the target repo holding composer.json/phpunit.xml/tests (Drop: "backend").
@@ -16,6 +16,16 @@ export interface NightShiftConfig {
    * repo's own root; only appPath (worktree root + this subdir) is where tests actually run.
    */
   readonly appSubdir: string;
+  /**
+   * Which TestFrameworkAdapter drives the target project's tests: "auto" (default) detects Pest
+   * then pytest then, only if TARGET_TEST_COMMAND is set, the generic command adapter; "pest",
+   * "pytest", and "generic" each force one. See src/adapters/selectAdapter.ts.
+   */
+  readonly targetAdapter: "auto" | "pest" | "pytest" | "generic";
+  /** Required for TARGET_ADAPTER=generic: the shell command template that runs the target's tests. */
+  readonly targetTestCommand: string | undefined;
+  /** Optional for TARGET_ADAPTER=generic: where that command writes JUnit XML; see GenericCommandAdapter. */
+  readonly targetJunitPath: string | undefined;
   /** How many hours one run is allowed to work before stopping gracefully. */
   readonly runHours: number;
   /** Hard USD spend cap for the whole run. */
@@ -28,10 +38,10 @@ export interface NightShiftConfig {
   readonly redisPrefix: string;
   /** Prefix for a per-worktree queue connection/name. */
   readonly queuePrefix: string;
-  /** Host Night Shift's own Laravel test runs use to reach the target's MySQL (outside its Docker network). */
+  /** Host Night Shift's own test runs use to reach the target's MySQL (outside its Docker network). Unused by non-Laravel adapters. */
   readonly dbHost: string;
   readonly dbPort: number;
-  /** Host Night Shift's own Laravel test runs use to reach the target's Redis. */
+  /** Host Night Shift's own test runs use to reach the target's Redis. Unused by non-Laravel adapters. */
   readonly redisHost: string;
   readonly redisPort: number;
   /** Path to the SQLite file backing the QueueStore. */
@@ -65,8 +75,22 @@ const DEFAULT_REDIS_PORT = 6379;
 const DEFAULT_RUNS_ROOT = "runs";
 const DEFAULT_WORK_ROOT = ".work";
 const DEFAULT_MAX_TOKENS_PER_TASK = 200_000;
+const DEFAULT_TARGET_ADAPTER = "auto";
+const VALID_TARGET_ADAPTERS = ["auto", "pest", "pytest", "generic"] as const;
+type TargetAdapterSetting = (typeof VALID_TARGET_ADAPTERS)[number];
 
 export class NightShiftConfigError extends Error {}
+
+function readTargetAdapter(env: NodeJS.ProcessEnv): TargetAdapterSetting {
+  const raw = env.TARGET_ADAPTER?.trim();
+  if (!raw) return DEFAULT_TARGET_ADAPTER;
+  if (!(VALID_TARGET_ADAPTERS as readonly string[]).includes(raw)) {
+    throw new NightShiftConfigError(
+      `TARGET_ADAPTER must be one of ${VALID_TARGET_ADAPTERS.join(", ")}; got ${JSON.stringify(raw)}.`
+    );
+  }
+  return raw as TargetAdapterSetting;
+}
 
 function readRequired(env: NodeJS.ProcessEnv, name: string): string {
   const value = env[name];
@@ -108,6 +132,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): NightShiftConf
     omegaModel,
     targetRepoPath: readRequired(env, "TARGET_REPO_PATH"),
     appSubdir: env.TARGET_APP_SUBDIR?.trim() || DEFAULT_APP_SUBDIR,
+    targetAdapter: readTargetAdapter(env),
+    targetTestCommand: env.TARGET_TEST_COMMAND?.trim() || undefined,
+    targetJunitPath: env.TARGET_JUNIT_PATH?.trim() || undefined,
     runHours: readPositiveNumber(env, "RUN_HOURS", DEFAULT_RUN_HOURS),
     maxUsd: readPositiveNumber(env, "MAX_USD", DEFAULT_MAX_USD),
     dbPrefix: env.NIGHTSHIFT_DB_PREFIX?.trim() || DEFAULT_DB_PREFIX,

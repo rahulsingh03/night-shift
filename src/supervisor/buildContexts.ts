@@ -1,4 +1,3 @@
-import { join } from "node:path";
 import type { NightShiftConfig } from "../config/env.js";
 import { EventLog } from "../events/EventLog.js";
 import { FakeFixerAgent, RealFixerAgent } from "../fixer/FixerAgent.js";
@@ -7,9 +6,27 @@ import { FakeHunterAgent, RealHunterAgent } from "../hunter/HunterAgent.js";
 import type { HunterContext } from "../hunter/runHunter.js";
 import { HunterTallyStore } from "../hunter/HunterTallyStore.js";
 import { QueueStore } from "../queue/QueueStore.js";
-import { PestRunner } from "../testrunner/PestRunner.js";
+import { selectAdapter } from "../adapters/selectAdapter.js";
+import type { TestFrameworkAdapter } from "../adapters/types.js";
 import { SpendLedger } from "./spendLedger.js";
 import { runPathsFor, type RunPaths } from "./paths.js";
+
+/**
+ * Builds the one TestFrameworkAdapter a run's Hunter and Fixer share, from TARGET_ADAPTER (default
+ * "auto"): Pest for Drop and any Pest/PHPUnit target, pytest, or a configured generic command. Both
+ * worker processes call this independently (each is spawned as its own OS process and has no
+ * memory shared with the other), so detection runs twice per run, which is cheap (a handful of
+ * `existsSync` calls) compared to the cost of a wrong guess silently drifting between them.
+ */
+export function selectConfiguredAdapter(config: NightShiftConfig): TestFrameworkAdapter {
+  return selectAdapter({
+    targetAdapter: config.targetAdapter,
+    targetRepoPath: config.targetRepoPath,
+    appSubdir: config.appSubdir,
+    targetTestCommand: config.targetTestCommand,
+    targetJunitPath: config.targetJunitPath,
+  });
+}
 
 const DEFAULT_LEASE_MS = 10 * 60_000; // 10 minutes: long enough for 50 isolated + 10 full-suite runs
 
@@ -37,7 +54,7 @@ export function buildHunterResources(config: NightShiftConfig, runId: string): H
   const tallies = new HunterTallyStore(paths.hunterTallyDbPath);
   const events = EventLog.forRun(runId, "hunter", { runsRoot: config.runsRoot });
   const spendLedger = new SpendLedger(paths.spendLedgerPath);
-  const runner = new PestRunner({ pestBinary: join(paths.hunterAppPath, "vendor", "bin", "pest") });
+  const runner = selectConfiguredAdapter(config);
 
   const agent = config.fakeModel
     ? new FakeHunterAgent()
@@ -73,7 +90,7 @@ export function buildFixerResources(config: NightShiftConfig, runId: string, bas
   const queue = new QueueStore(paths.queueDbPath);
   const events = EventLog.forRun(runId, "fixer", { runsRoot: config.runsRoot });
   const spendLedger = new SpendLedger(paths.spendLedgerPath);
-  const runner = new PestRunner({ pestBinary: join(paths.fixerAppPath, "vendor", "bin", "pest") });
+  const runner = selectConfiguredAdapter(config);
 
   const agent = config.fakeModel
     ? new FakeFixerAgent()
@@ -97,6 +114,7 @@ export function buildFixerResources(config: NightShiftConfig, runId: string, bas
     events,
     workerId,
     leaseMs: DEFAULT_LEASE_MS,
+    cheatPatterns: runner.cheatPatterns(),
   };
 
   return {
