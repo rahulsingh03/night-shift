@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { TestFrameworkAdapter } from "../adapters/types.js";
 import type { EventLog } from "../events/EventLog.js";
 import { classToFilePath, type Psr4Mapping } from "../fixer/classFilePath.js";
@@ -32,8 +32,24 @@ export interface WorktreeEnv {
 
 export interface IsolationOptions {
   readonly targetRepoPath: string;
-  /** Directory that will hold one subdirectory per role, e.g. <nightShiftRoot>/.work. */
+  /**
+   * Directory that will hold one subdirectory per role, e.g. <nightShiftRoot>/.work. May be
+   * relative; it is resolved against `nightShiftRoot` (default `process.cwd()`), never against
+   * `targetRepoPath` -- a worktree path built relative to the wrong base is exactly how worktrees
+   * previously ended up created inside the target repo itself (git resolves a relative `worktree
+   * add` destination against the `-C`/`cwd` it was run with, which is targetRepoPath, not Night
+   * Shift's own cwd).
+   */
   readonly workRoot: string;
+  /** Base directory workRoot resolves against when relative. Defaults to `process.cwd()`; a test
+   *  injection point so resolution never depends on where the test runner itself happens to run. */
+  readonly nightShiftRoot?: string;
+  /**
+   * Extra absolute repo roots a worktree destination must never resolve into, in addition to
+   * targetRepoPath and the built-in {@link PROTECTED_REPO_PATHS}. Checked by realpath, so a symlink
+   * cannot be used to route around the guard.
+   */
+  readonly protectedRepoPaths?: readonly string[];
   /** The one commit every role's worktree is pinned to, so Hunter and Fixer see the same code. */
   readonly baseCommit: string;
   readonly dbPrefix: string;
@@ -104,6 +120,13 @@ export function resolvePinnedCommit(targetRepoPath: string, ref = "HEAD"): strin
  * the same commit can coexist in several worktrees at once; a branch checkout cannot.
  */
 export function createWorktree(targetRepoPath: string, worktreePath: string, commit: string): void {
+  // Hard guard, not just a convention: git resolves a relative destination against the `cwd` it was
+  // run with below (targetRepoPath, via `-C`-equivalent), never against Night Shift's own cwd -- a
+  // relative path here is exactly the bug that put worktrees inside the target repo. Every caller
+  // must resolve to absolute first (setupIsolatedWorkspaces always does).
+  if (!isAbsolute(worktreePath)) {
+    throw new Error(`createWorktree: worktreePath must be absolute; got "${worktreePath}". Resolve it before calling.`);
+  }
   mkdirSync(dirname(worktreePath), { recursive: true });
   runGit(["worktree", "add", "--detach", worktreePath, commit], targetRepoPath);
 }
@@ -185,6 +208,64 @@ function looksLikeWorktreeDir(worktreePath: string): boolean {
 }
 
 /**
+ * Repo roots a worktree destination must never resolve into, on top of targetRepoPath -- a
+ * hard-coded backstop that is always checked, never something a bad workRoot or config value can
+ * override. Empty by default; a caller that knows about other repos it must protect adds to it via
+ * `IsolationOptions.protectedRepoPaths` (both lists are checked together).
+ */
+export const PROTECTED_REPO_PATHS: readonly string[] = [];
+
+/**
+ * The hard guard behind every worktree destination this module builds, run before any worktree is
+ * created or moved (for both the fresh-create and recreate paths): the destination must resolve
+ * (by realpath, so a symlink cannot route around it) inside Night Shift's own `workRootAbs`, and
+ * must not resolve inside the target repo's own checkout or any entry of {@link PROTECTED_REPO_PATHS}
+ * / `options.protectedRepoPaths`. This is the backstop against a misconfigured or relative workRoot
+ * ever landing a worktree inside the target repo (or another protected repo) again.
+ */
+function assertWorktreeDestinationSafe(options: IsolationOptions, workRootAbs: string, worktreePath: string): void {
+  if (!isAbsolute(worktreePath)) {
+    throw new Error(`Refusing to use a non-absolute worktree destination "${worktreePath}".`);
+  }
+  const realCandidate = tryRealpath(worktreePath);
+  const protectedRoots = [options.targetRepoPath, ...PROTECTED_REPO_PATHS, ...(options.protectedRepoPaths ?? [])];
+  for (const protectedPath of protectedRoots) {
+    const realProtected = tryRealpath(protectedPath);
+    if (realCandidate === realProtected || isPathInside(realProtected, realCandidate)) {
+      throw new Error(
+        `Refusing to use "${worktreePath}" as a worktree destination: it resolves to "${realCandidate}", inside a protected repo ("${realProtected}"). Worktrees must live under Night Shift's own workRoot, never inside the target repo or another protected repo.`
+      );
+    }
+  }
+  assertPathInsideRoot(workRootAbs, worktreePath, "use as a worktree destination");
+}
+
+/**
+ * Logs one `foreign_worktree_detected` event per worktree `git worktree list` already knows about
+ * under the target repo that this run neither owns (its path is not one of `ownedPaths`) nor is the
+ * target repo's own main checkout (always the first entry in git's porcelain output). A foreign
+ * worktree is not an error -- it may be a developer's own manual worktree -- so this only warns,
+ * never halts; it runs once, before this run creates or reuses anything, so "this run" always means
+ * exactly this call's own hunter/fixer paths.
+ */
+function preflightWarnForeignWorktrees(options: IsolationOptions, ownedPaths: readonly string[]): void {
+  const registered = listWorktrees(options.targetRepoPath);
+  if (registered.length === 0) return;
+  const mainWorktreeRealPath = tryRealpath(registered[0]!.path); // git's porcelain output always lists the main checkout first
+  const ownedRealPaths = new Set(ownedPaths.map((path) => tryRealpath(path)));
+  for (const entry of registered) {
+    const realPath = tryRealpath(entry.path);
+    if (realPath === mainWorktreeRealPath || ownedRealPaths.has(realPath)) continue;
+    options.events?.write({
+      agent: "supervisor",
+      task: null,
+      type: "foreign_worktree_detected",
+      detail: `path=${entry.path} is a worktree of the target repo that this Night Shift run did not create; verify it is expected.`,
+    });
+  }
+}
+
+/**
  * Classifies and, if needed, repairs one role's worktree before it is used, so a restarted run
  * (the pull-the-plug drill resumes mid-run) never calls `git worktree add` on a path git already
  * manages, and never silently rebuilds a worktree holding a Fixer's in-progress fix. Paths are
@@ -208,7 +289,13 @@ function looksLikeWorktreeDir(worktreePath: string): boolean {
  *   emptied). Only then is a fresh worktree created at the pinned commit.
  * - Missing entirely (no registration, no directory): a fresh worktree is created.
  */
-function ensureRoleWorktree(options: IsolationOptions, role: WorkerRole, worktreePath: string, baseCommit: string): WorkspaceOutcome {
+function ensureRoleWorktree(
+  options: IsolationOptions,
+  role: WorkerRole,
+  worktreePath: string,
+  workRootAbs: string,
+  baseCommit: string
+): WorkspaceOutcome {
   const registered = listWorktrees(options.targetRepoPath);
   const resolvedWorktreePath = tryRealpath(worktreePath);
   const entry = registered.find((candidate) => tryRealpath(candidate.path) === resolvedWorktreePath);
@@ -229,7 +316,7 @@ function ensureRoleWorktree(options: IsolationOptions, role: WorkerRole, worktre
     // (the prune above only clears a registration whose directory is gone, never one that exists
     // but looks broken). Move it aside rather than delete it, so nothing already on disk is lost,
     // and refuse outright if the resolved path somehow lands outside workRoot.
-    assertPathInsideRoot(options.workRoot, worktreePath, "move aside stale workspace");
+    assertPathInsideRoot(workRootAbs, worktreePath, "move aside stale workspace");
     const stalePath = join(dirname(worktreePath), `${role}.stale-${Date.now()}`);
     renameSync(worktreePath, stalePath);
     // The directory git had registered at worktreePath, if any, is now gone from that path: prune
@@ -525,12 +612,33 @@ export function verifyVendorIsolation(
  * canary class not resolving inside it) throws immediately, halting setup before any worker ever
  * starts on it, with the specific reason in the thrown error and (if `options.events` is given) a
  * matching `vendor_isolation_check_failed` event.
+ *
+ * Every worktree destination is built absolute -- `resolve(nightShiftRoot, workRoot, role)`, never
+ * a bare relative join -- and checked by `assertWorktreeDestinationSafe` before anything touches
+ * disk: refused if it resolves inside the target repo, any protected repo, or outside workRoot
+ * itself. A relative path handed to git's own `worktree add` resolves against the `cwd` that
+ * command runs with (the target repo), not Night Shift's own cwd, which is exactly how worktrees
+ * previously ended up created inside the target repo. `preflightWarnForeignWorktrees` also runs
+ * once up front, logging (never halting on) any worktree `git worktree list` already knows about
+ * under the target repo that this call does not own.
  */
 export function setupIsolatedWorkspaces(options: IsolationOptions): WorktreeHandle[] {
-  mkdirSync(options.workRoot, { recursive: true });
+  const nightShiftRoot = options.nightShiftRoot ?? process.cwd();
+  const workRootAbs = resolve(nightShiftRoot, options.workRoot);
+  mkdirSync(workRootAbs, { recursive: true });
+
+  const worktreePaths: Record<WorkerRole, string> = {
+    hunter: resolve(workRootAbs, "hunter"),
+    fixer: resolve(workRootAbs, "fixer"),
+  };
+  for (const role of WORKER_ROLES) {
+    assertWorktreeDestinationSafe(options, workRootAbs, worktreePaths[role]);
+  }
+  preflightWarnForeignWorktrees(options, Object.values(worktreePaths));
+
   return WORKER_ROLES.map((role) => {
-    const worktreePath = join(options.workRoot, role);
-    const workspaceOutcome = ensureRoleWorktree(options, role, worktreePath, options.baseCommit);
+    const worktreePath = worktreePaths[role];
+    const workspaceOutcome = ensureRoleWorktree(options, role, worktreePath, workRootAbs, options.baseCommit);
     options.events?.write({
       agent: "supervisor",
       task: null,

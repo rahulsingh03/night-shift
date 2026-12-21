@@ -1,5 +1,18 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -144,6 +157,24 @@ describe("workspace isolation", () => {
   });
 
   afterEach(() => {
+    // Clean up every worktree this test registered against the fixture repo, through git's own
+    // bookkeeping (`git worktree remove --force` + `prune`), never just rmSync'ing the temp root --
+    // that would silently miss a worktree that (by a bug) landed outside root, which is exactly the
+    // class of bug these tests guard against.
+    try {
+      const entries = listWorktrees(targetRepoPath);
+      for (const entry of entries.slice(1)) {
+        // [0] is always the main checkout itself (git's own porcelain output lists it first)
+        try {
+          removeWorktree(targetRepoPath, entry.path);
+        } catch {
+          // its directory may already be gone (a test removed it directly); prune below handles that
+        }
+      }
+      git(["worktree", "prune"], targetRepoPath);
+    } catch {
+      // targetRepoPath itself may already be gone (a test deleted it directly); nothing left to clean
+    }
     // maxRetries/retryDelay: a git worktree directory can briefly hold a lock file under heavy
     // parallel test load; a bare force:true can race it as ENOTEMPTY, so retry a few times.
     rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
@@ -620,5 +651,92 @@ describe("workspace isolation", () => {
     const contents = readFileSync(path, "utf8");
     expect(contents).toContain(`REDIS_DB=${env.redisDb}`);
     expect(contents).not.toContain("APP_KEY="); // nothing to copy forward; absence, not a blank line
+  });
+
+  it("createWorktree refuses a relative destination path: worktree paths must always be absolute", () => {
+    expect(() => createWorktree(targetRepoPath, join("relative", "hunter"), options.baseCommit)).toThrow(/must be absolute/);
+  });
+
+  it(
+    "regression (npm run nightshift -- --fake-model, worktrees landing inside the target repo): a " +
+      "relative workRoot resolves against nightShiftRoot, never against targetRepoPath",
+    () => {
+      const nightShiftRoot = join(root, "night-shift-cwd");
+      mkdirSync(nightShiftRoot, { recursive: true });
+      const relativeOptions: IsolationOptions = { ...options, workRoot: ".work", nightShiftRoot };
+
+      const handles = setupIsolatedWorkspaces(relativeOptions);
+
+      for (const handle of handles) {
+        expect(handle.path).toBe(join(nightShiftRoot, ".work", handle.role));
+        expect(handle.path.startsWith(realpathSync(targetRepoPath))).toBe(false);
+      }
+      // never created inside the target repo, which is exactly the bug this guards against
+      expect(existsSync(join(targetRepoPath, ".work"))).toBe(false);
+      // `git worktree add` ran with the resolved absolute destination, so git's own listing agrees
+      for (const entry of listWorktrees(targetRepoPath)) {
+        expect(entry.path.startsWith(realpathSync(root))).toBe(true);
+      }
+    }
+  );
+
+  it("never registers a worktree path outside the fixture's own temp root (git worktree list is the source of truth)", () => {
+    setupIsolatedWorkspaces(options);
+
+    const entries = listWorktrees(targetRepoPath);
+    expect(entries.length).toBeGreaterThanOrEqual(3); // main checkout + hunter + fixer
+    const realRoot = realpathSync(root);
+    for (const entry of entries) {
+      expect(entry.path.startsWith(realRoot)).toBe(true);
+    }
+  });
+
+  it("refuses to create a worktree whose resolved destination is inside the target repo itself", () => {
+    const insideTargetOptions: IsolationOptions = { ...options, workRoot: join(targetRepoPath, ".work") };
+    expect(() => setupIsolatedWorkspaces(insideTargetOptions)).toThrow(/inside a protected repo/);
+  });
+
+  it("refuses to create a worktree whose resolved destination is inside an extra protectedRepoPaths entry", () => {
+    const otherProtectedRepo = join(root, "another-protected-repo");
+    mkdirSync(otherProtectedRepo, { recursive: true });
+    const badOptions: IsolationOptions = {
+      ...options,
+      workRoot: join(otherProtectedRepo, "nested", ".work"),
+      protectedRepoPaths: [otherProtectedRepo],
+    };
+    expect(() => setupIsolatedWorkspaces(badOptions)).toThrow(/inside a protected repo/);
+  });
+
+  it("preflight logs a foreign_worktree_detected event for a worktree under the target repo this run did not create", () => {
+    const foreignPath = join(root, "manual-worktree");
+    createWorktree(targetRepoPath, foreignPath, options.baseCommit);
+
+    const eventsPath = join(root, "events.jsonl");
+    const events = new EventLog(eventsPath, "supervisor");
+
+    setupIsolatedWorkspaces({ ...options, events });
+
+    const lines = readFileSync(eventsPath, "utf8")
+      .split("\n")
+      .filter((line) => line.length > 0)
+      .map((line) => JSON.parse(line) as { type: string; detail: string });
+    const foreign = lines.filter((e) => e.type === "foreign_worktree_detected");
+    // exactly the manually-created one -- hunter/fixer (this run's own) must never be flagged
+    expect(foreign).toHaveLength(1);
+    expect(foreign[0]!.detail).toContain(foreignPath);
+  });
+
+  it("preflight never flags this run's own hunter/fixer worktrees as foreign, even on a second setup", () => {
+    const eventsPath = join(root, "events.jsonl");
+    const events = new EventLog(eventsPath, "supervisor");
+
+    setupIsolatedWorkspaces({ ...options, events });
+    setupIsolatedWorkspaces({ ...options, events }); // reuse path; preflight runs again
+
+    const lines = readFileSync(eventsPath, "utf8")
+      .split("\n")
+      .filter((line) => line.length > 0)
+      .map((line) => JSON.parse(line) as { type: string });
+    expect(lines.some((e) => e.type === "foreign_worktree_detected")).toBe(false);
   });
 });
