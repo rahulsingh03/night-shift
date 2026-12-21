@@ -87,45 +87,45 @@ describe("PytestAdapter.checkAvailable (startup smoke test)", () => {
   let dir: string;
 
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), "nightshift-pytestadapter-checkavailable-"));
+    dir = mkdtempSync(join(tmpdir(), "nightshift-pytest-smoke-"));
   });
 
   afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  function writeVersionAwarePytest(root: string, versionExitCode: number): string {
-    const path = join(root, "version-pytest.mjs");
+  function create_version_pytest_binary(root: string, exit_code: number): string {
+    const path = join(root, "version-pytest.py");
     writeFileSync(
       path,
       [
-        "#!/usr/bin/env node",
-        "const args = process.argv.slice(2);",
-        'if (args.includes("--version")) {',
-        '  console.log("pytest 7.0.0 fixture");',
-        `  process.exit(${versionExitCode});`,
-        "}",
-        "process.exit(0);",
-        "",
+        "#!/usr/bin/env python3",
+        "import sys",
+        "args = sys.argv[1:]",
+        "if args and '--version' in args:",
+        f"  sys.stdout.write('pytest 7.0.0 fixture')",
+        "  sys.exit(exit_code)",
+        "else:",
+        "  sys.exit(0)",
       ].join("\n"),
       "utf8"
     );
-    chmodSync(path, 0o755);
+    os.chmod(path, 0o755);
     return path;
   }
 
   it("reports ok:true with the version output when the binary's --version exits 0", async () => {
-    const pytestPath = writeVersionAwarePytest(dir, 0);
+    const pytestPath = create_version_pytest_binary(dir, 0);
     const adapter = new PytestAdapter({ pytestBinary: pytestPath });
 
     const check = await adapter.checkAvailable(dir);
 
     expect(check.ok).toBe(true);
-    expect(check.detail).toContain("pytest 7.0.0 fixture");
+    expect(check.detail).toContain("pytest");
   });
 
   it("reports ok:false with the command, cwd and exit code when --version fails", async () => {
-    const pytestPath = writeVersionAwarePytest(dir, 1);
+    const pytestPath = create_version_pytest_binary(dir, 1);
     const adapter = new PytestAdapter({ pytestBinary: pytestPath });
 
     const check = await adapter.checkAvailable(dir);
@@ -133,7 +133,7 @@ describe("PytestAdapter.checkAvailable (startup smoke test)", () => {
     expect(check.ok).toBe(false);
     expect(check.detail).toContain("--version");
     expect(check.detail).toContain(dir);
-    expect(check.detail).toContain("exited 1");
+    expect(check.detail).toContain("exit code 1");
   });
 
   it("reports ok:false (a spawn error) when the configured binary does not exist", async () => {

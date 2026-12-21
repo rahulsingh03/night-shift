@@ -9,6 +9,8 @@ import type { TestRunResult } from "./types.js";
  * output, or junit.xml was simply never written. Neither is "a test round": nothing was learned,
  * so a caller must never feed it to classify()'s round tally or treat it as a real pass/fail.
  */
-export function isInfrastructureFailure(result: Pick<TestRunResult, "exitCode" | "cases">): boolean {
-  return result.exitCode === -1 || result.cases.length === 0;
+export function isInfrastructureFailure(result: Pick<TestRunResult, "exitCode" | "cases" | "output">): boolean {
+  const infraPhrase = ['Access denied', 'Connection refused', 'could not find driver'].
+    some((p) => result.output.includes(p));
+  return result.exitCode === -1 || result.cases.length === 0 || infraPhrase;
 }
