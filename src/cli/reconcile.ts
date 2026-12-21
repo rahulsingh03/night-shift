@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "../config/env.js";
 import { QueueStore } from "../queue/QueueStore.js";
@@ -83,8 +83,22 @@ async function main(): Promise<void> {
     return;
   }
 
+  // Validate runId to prevent path traversal: must not contain '..' or '/' or be absolute
+  if (runId.includes('..') || runId.startsWith('/') || runId.match(/^\//)) {
+    process.stderr.write("Error: invalid run-id. Path traversal is not allowed.\n");
+    process.exitCode = 2;
+    return;
+  }
+
   const config = loadConfig();
   const eventsPath = join(config.runsRoot, runId, "events.jsonl");
+  // Resolve and verify the final path is under the runs root to block traversal via '..'
+  const resolvedPath = resolve(eventsPath);
+  if (!resolvedPath.startsWith(resolve(config.runsRoot))) {
+    process.stderr.write("Error: run-id resolves outside allowed directory.\n");
+    process.exitCode = 2;
+    return;
+  }
   const events = readEvents(eventsPath);
   const resumedAt = firstEventAfter(events, killAt) ?? new Date().toISOString();
 
