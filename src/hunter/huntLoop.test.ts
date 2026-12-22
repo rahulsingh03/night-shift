@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { EventLog, type NightShiftEvent } from "../events/EventLog.js";
 import { QueueStore } from "../queue/QueueStore.js";
+import { ModelKeyRejectedError } from "../supervisor/workerHalt.js";
 import { PestRunner } from "../testrunner/PestRunner.js";
 import { FakeHunterAgent, type HunterAgent } from "./HunterAgent.js";
 import { HunterTallyStore } from "./HunterTallyStore.js";
@@ -548,6 +549,21 @@ describe("runHuntCycle / runHuntLoop", () => {
       expect(events.some((e) => e.type === "round_finished")).toBe(false);
     }
   );
+
+  it("a rejected model key halts at the first one: one worker_halted event, no retry, no cycle_error", async () => {
+    let calls = 0;
+    const runner = {
+      run: () => {
+        calls += 1;
+        return Promise.reject(new ModelKeyRejectedError("check OPENAI_API_KEY", "provider said no"));
+      },
+    };
+    await expect(runHuntLoop({ ...ctx, runner }, 2000, () => false, 0, 0, { sleep: () => Promise.resolve() })).rejects.toThrow(ModelKeyRejectedError);
+    expect(calls).toBe(1);
+    const events = readEvents(eventsPath);
+    expect(events.filter((e) => e.type === "worker_halted").map((e) => e.detail)).toEqual(["check OPENAI_API_KEY; lastError=provider said no"]);
+    expect(events.some((e) => e.type === "cycle_error")).toBe(false);
+  });
 
   it("a real pass between infrastructure failures resets the consecutive-failure counter (never halts on non-consecutive failures)", async () => {
     const sleeps: number[] = [];

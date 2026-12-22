@@ -4,7 +4,7 @@ import { isPastDeadline, markRunStopped, recordActiveTime, type RunRecord } from
 import type { SpendLedger } from "./spendLedger.js";
 import { join } from "node:path";
 import { readEventLines } from "../events/readEvents.js";
-import { parseHaltDetail, WORKER_HALTED_EXIT_CODE } from "./workerHalt.js";
+import { MODEL_KEY_REJECTED_EXIT_CODE, parseHaltDetail, WORKER_HALTED_EXIT_CODE } from "./workerHalt.js";
 
 export type WorkerRole = "hunter" | "fixer";
 
@@ -78,10 +78,10 @@ const DEFAULT_CRASH_WINDOW_MS = 10 * 60 * 1000;
 /** Grace period between SIGTERM and SIGKILL when stopping a worker that does not exit on its own. */
 const KILL_GRACE_MS = 5_000;
 
-export type StopReason = "deadline_reached" | "budget_exhausted" | "worker_exhausted" | "worker_halted" | "signal" | "manual";
+export type StopReason = "deadline_reached" | "budget_exhausted" | "worker_exhausted" | "worker_halted" | "model_key_rejected" | "signal" | "manual";
 
 /** Stop reasons that mean the run failed (a role is gone for good), not that it finished: exit non-zero. */
-export const FAILED_STOP_REASONS: readonly StopReason[] = ["worker_halted", "worker_exhausted"];
+export const FAILED_STOP_REASONS: readonly StopReason[] = ["worker_halted", "worker_exhausted", "model_key_rejected"];
 
 export function isFailedStopReason(reason: StopReason | null): boolean {
   return reason !== null && FAILED_STOP_REASONS.includes(reason);
@@ -160,10 +160,10 @@ export class Supervisor {
   }
 
   /** Why a role halted itself, from its own worker_halted event (written before it exits, so never missed). */
-  private readHalt(role: WorkerRole): { readonly reason: string; readonly lastError: string | null } {
+  private readHalt(role: WorkerRole, exitCode: number): { readonly reason: string; readonly lastError: string | null } {
     const events = readEventLines(join(this.options.runsRoot, this.options.runId, "events.jsonl"));
     const halted = events.findLast((event) => event.type === "worker_halted" && event.agent === role);
-    return halted ? parseHaltDetail(halted.detail) : { reason: `halted permanently (exit ${WORKER_HALTED_EXIT_CODE})`, lastError: null };
+    return halted ? parseHaltDetail(halted.detail) : { reason: `halted permanently (exit ${exitCode})`, lastError: null };
   }
 
   /** Logs run_failed with the reason, then stops every remaining worker. */
@@ -219,7 +219,7 @@ export class Supervisor {
         type: "worker_exited",
         detail: `role=${role} code=${code ?? "null"} signal=${signal ?? "null"} clean=${clean}`,
       });
-      const halt = code === WORKER_HALTED_EXIT_CODE ? this.readHalt(role) : null;
+      const halt = code === WORKER_HALTED_EXIT_CODE || code === MODEL_KEY_REJECTED_EXIT_CODE ? this.readHalt(role, code) : null;
       const stderrMessage = lastErrorMessage(stderrTail, this.options.redactEnv ?? process.env);
       if (!clean) {
         // A halted worker's stderr holds only unrelated output (git's "HEAD is now at ...").
@@ -244,7 +244,8 @@ export class Supervisor {
           type: "worker_not_restarted",
           detail: `role=${role} halted deliberately; will not be restarted`,
         });
-        this.failRun("worker_halted", `role=${role} ${halt.reason}`, halt.lastError);
+        const reason = code === MODEL_KEY_REJECTED_EXIT_CODE ? "model_key_rejected" : "worker_halted";
+        this.failRun(reason, `role=${role} ${halt.reason}`, halt.lastError);
         return;
       }
 

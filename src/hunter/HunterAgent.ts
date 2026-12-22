@@ -3,6 +3,7 @@ import type { FlakeCategory } from "../queue/types.js";
 import type { EventLog } from "../events/EventLog.js";
 import { createReadFileTool } from "../tools/fsTools.js";
 import { logToolDenials } from "../tools/toolDenials.js";
+import { failOnRejectedKey } from "../supervisor/modelKey.js";
 import { createRecordHypothesisTool } from "../tools/queueTools.js";
 import { createRunTestsTool } from "../tools/testTools.js";
 import type { QueueStore } from "../queue/QueueStore.js";
@@ -138,7 +139,7 @@ export class RealHunterAgent implements HunterAgent {
       this.options.maxTokensPerTask ?? DEFAULT_MAX_TOKENS_PER_TASK,
       this.options.providers
     );
-    const result = await runAgent(spec, prompt, budgetedRunOptions);
+    const result = await failOnRejectedKey(this.options.model, () => runAgent(spec, prompt, budgetedRunOptions));
     this.options.spendLedger?.recordRunOutput(
       this.options.workerId ?? "hunter",
       result.modelSelection?.effective ?? this.options.model,

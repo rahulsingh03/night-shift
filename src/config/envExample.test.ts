@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseEnv } from "node:util";
 import { describe, expect, it } from "vitest";
-import { modelKeyEnvVar } from "../cli/doctor.js";
+import { modelKeyEnvVar } from "../supervisor/modelKey.js";
 import { loadConfig, NIGHTSHIFT_PACKAGE_ROOT } from "./env.js";
 import { looksLikeSecret } from "./secrets.js";
 

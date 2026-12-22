@@ -2,7 +2,9 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { formatCheck, modelKeyEnvVar, nodeVersionAtLeast, runDoctor, type CommandResult, type DoctorDeps } from "./doctor.js";
+import { ModelProviderHttpError } from "@future-agi/omega-core";
+import { modelKeyEnvVar } from "../supervisor/modelKey.js";
+import { formatCheck, nodeVersionAtLeast, runDoctor, type CommandResult, type DoctorDeps } from "./doctor.js";
 
 const secret = ["not", "a", "real", "value"].join("-");
 
@@ -11,6 +13,7 @@ describe("nightshift:doctor", () => {
   let target: string;
   let mysqlEnvSeen: Readonly<Record<string, string>> | undefined;
   let mysqlArgsSeen: readonly string[] | undefined;
+  let pinged: string[];
 
   beforeEach(() => {
     root = realpathSync(mkdtempSync(join(tmpdir(), "nightshift-doctor-")));
@@ -18,13 +21,14 @@ describe("nightshift:doctor", () => {
     mkdirSync(target);
     mysqlEnvSeen = undefined;
     mysqlArgsSeen = undefined;
+    pinged = [];
   });
 
   afterEach(() => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  function deps(overrides: { php?: CommandResult; mysql?: CommandResult; redis?: string | Error; node?: string } = {}): DoctorDeps {
+  function deps(overrides: { php?: CommandResult; mysql?: CommandResult; redis?: string | Error; node?: string; model?: Error } = {}): DoctorDeps {
     return {
       nodeVersion: overrides.node ?? "v22.18.0",
       mysqlProbeScript: "/probe.php",
@@ -36,6 +40,10 @@ describe("nightshift:doctor", () => {
         }
         if (command === "php") return overrides.php ?? { status: 0, output: "PHP 8.4.0" };
         return { status: 0, output: `${command} 1.0` };
+      },
+      pingModel: (model) => {
+        pinged.push(model);
+        return overrides.model ? Promise.reject(overrides.model) : Promise.resolve();
       },
       redisPing: () => (overrides.redis instanceof Error ? Promise.reject(overrides.redis) : Promise.resolve(overrides.redis ?? "+PONG")),
     };
@@ -53,7 +61,9 @@ describe("nightshift:doctor", () => {
   it("passes every check when all dependencies are healthy", async () => {
     const checks = await runDoctor(env(), deps(), root);
     expect(checks.filter((c) => !c.ok)).toEqual([]);
-    expect(checks.map((c) => c.name)).toEqual(["node", "git", "php", "composer", "target repo", "clone paths", "mysql", "redis", "work dir", "model key"]);
+    expect(checks.map((c) => c.name)).toEqual(["node", "git", "php", "composer", "target repo", "clone paths", "mysql", "redis", "work dir", "model key", "model call"]);
+    expect(checks.at(-1)!.detail).toBe("skipped (fake-model)");
+    expect(pinged).toEqual([]);
   });
 
   it("warns (never fails) when a TARGET_CLONE_PATHS entry is missing in the target repo", async () => {
@@ -96,6 +106,30 @@ describe("nightshift:doctor", () => {
       expect(check.ok).toBe(false);
       expect(formatCheck(check)).toMatch(/^FAIL .*\n {6}hint: /);
     }
+    expect(pinged).toEqual([]); // no key: nothing to call with
+  });
+
+  const realModel = { NIGHTSHIFT_FAKE_MODEL: "0", OMEGA_MODEL: "openai:gpt-4o-mini", OPENAI_API_KEY: secret };
+
+  it("makes exactly one model call when the key is set", async () => {
+    const checks = await runDoctor(env(realModel), deps(), root);
+    expect(pinged).toEqual(["openai:gpt-4o-mini"]);
+    expect(checks.at(-1)).toMatchObject({ name: "model call", ok: true, detail: "openai:gpt-4o-mini answered" });
+  });
+
+  it.each([
+    [401, /rejected the API key \(HTTP 401\): OPENAI_API_KEY is missing, wrong or revoked/],
+    [402, /requires payment \(HTTP 402\): the account behind OPENAI_API_KEY has no credit left/],
+    [403, /refused access to openai:gpt-4o-mini \(HTTP 403\): the key in OPENAI_API_KEY/],
+    [404, /openai:gpt-4o-mini failed: .*404/],
+  ])("reports a %i from the provider clearly, never printing the key", async (status, message) => {
+    const model = new ModelProviderHttpError(`Model provider openai failed: ${status} you sent ${secret}`, status);
+    const checks = await runDoctor(env(realModel), deps({ model }), root);
+    const call = checks.find((c) => c.name === "model call")!;
+    expect(call.ok).toBe(false);
+    expect(call.detail).toMatch(message);
+    expect(formatCheck(call)).toMatch(/^FAIL .*\n {6}hint: /);
+    expect(checks.map(formatCheck).join("\n")).not.toContain(secret);
   });
 
   it("parses versions and provider key names", () => {

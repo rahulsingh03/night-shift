@@ -26,7 +26,7 @@ export interface SpawnWithTimeoutOptions {
   readonly env?: Readonly<Record<string, string>>;
 }
 
-const SECRET_KEY_PATTERN = /PASSWORD|SECRET|TOKEN/i;
+const SECRET_KEY_PATTERN = /PASSWORD|SECRET|TOKEN|API_?KEY/i;
 export const REDACTED = "[redacted]";
 
 /** Replaces every occurrence of a secret-looking env value in `text` with [redacted]. */

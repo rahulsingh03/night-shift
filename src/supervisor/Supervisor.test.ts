@@ -8,7 +8,7 @@ import { writeMorningReport } from "../report/morningReport.js";
 import { createRun, loadRun, resumeRun } from "./RunStore.js";
 import { SpendLedger } from "./spendLedger.js";
 import { isFailedStopReason, Supervisor, type SupervisedProcess, type WorkerRole } from "./Supervisor.js";
-import { haltDetail, WORKER_HALTED_EXIT_CODE } from "./workerHalt.js";
+import { haltDetail, MODEL_KEY_REJECTED_EXIT_CODE, WORKER_HALTED_EXIT_CODE } from "./workerHalt.js";
 
 let nextFakePid = 1;
 
@@ -355,6 +355,24 @@ describe("Supervisor", () => {
     const crashed = loggedEvents().find((e) => e.type === "worker_crashed");
     expect(crashed?.detail).toContain("lastError=halted after 5 failures");
     expect(crashed?.detail).not.toContain("HEAD is now");
+  });
+
+  it("a rejected model key fails the run at once as model_key_rejected, stopping the other worker and restarting none", () => {
+    const supervisor = makeSupervisor();
+    supervisor.start();
+    events.write({ agent: "fixer", task: null, type: "worker_halted", detail: haltDetail("openai rejected the API key: check OPENAI_API_KEY", "401") });
+
+    processes.fixer[0]!.exit(MODEL_KEY_REJECTED_EXIT_CODE);
+    scheduler.advance(60_000);
+
+    expect(supervisor.getStopReason()).toBe("model_key_rejected");
+    expect(isFailedStopReason(supervisor.getStopReason())).toBe(true);
+    expect(processes.hunter[0]!.killedWith).toContain("SIGTERM");
+    expect([processes.hunter.length, processes.fixer.length]).toEqual([1, 1]);
+    const failed = readFileSync(join(runsRoot, "run-1", "events.jsonl"), "utf8").split("\n").filter((line) => line.includes('"run_failed"'));
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toContain("reason=model_key_rejected role=fixer openai rejected the API key: check OPENAI_API_KEY");
+    expect(loadRun(runsRoot, "run-1").stopReason).toBe("model_key_rejected");
   });
 
   it("deadline and budget stops are not failures; worker_exhausted is", () => {

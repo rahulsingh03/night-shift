@@ -1,12 +1,15 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { NightShiftEvent } from "../events/EventLog.js";
 import { readEventLines } from "../events/readEvents.js";
 import { globalLockPath, RunLock, runLockPath } from "../supervisor/runLock.js";
-import { loadRun } from "../supervisor/RunStore.js";
+import { QueueStore } from "../queue/QueueStore.js";
+import { createRun, loadRun } from "../supervisor/RunStore.js";
 import { failureBanner, main } from "./nightshift.js";
 
 // Test-only helper for a fixture repo; same PATH-by-design reasoning as other gitOps-adjacent tests.
@@ -79,6 +82,8 @@ const ENV_KEYS = [
   "NIGHTSHIFT_RUNS_ROOT",
   "NIGHTSHIFT_WORK_ROOT",
   "NIGHTSHIFT_QUEUE_DB_PATH",
+  "OPENAI_API_KEY",
+  "OPENAI_BASE_URL",
 ] as const;
 
 it("--override-model without --resume is refused", async () => {
@@ -164,6 +169,62 @@ describe("nightshift main (real child processes, --fake-model)", () => {
       expect(events.filter((e) => e.type === "worker_crashed" || e.type === "cycle_error")).toEqual([]);
     },
     30_000
+  );
+
+  it(
+    "a 401 from the model provider (a local stub) fails the whole run at once: model_key_rejected, no restart, no key anywhere",
+    async () => {
+      const key = ["placeholder", "provider", "credential"].join("-");
+      let calls = 0;
+      const provider = createServer((_request, response) => {
+        calls += 1;
+        response.writeHead(401, { "content-type": "application/json" });
+        response.end(JSON.stringify({ error: { message: `Incorrect API key provided: ${key}` } }));
+      });
+      await new Promise<void>((resolve) => provider.listen(0, "127.0.0.1", resolve));
+      const runsRoot = join(root, "runs");
+      Object.assign(process.env, {
+        TARGET_REPO_PATH: targetRepoPath,
+        TARGET_APP_SUBDIR: "backend",
+        NIGHTSHIFT_RUNS_ROOT: runsRoot,
+        NIGHTSHIFT_WORK_ROOT: join(root, ".work"),
+        OMEGA_MODEL: "openai:gpt-4o-mini",
+        OPENAI_API_KEY: key,
+        OPENAI_BASE_URL: `http://127.0.0.1:${(provider.address() as AddressInfo).port}/v1`,
+      });
+      for (const name of ["NIGHTSHIFT_FAKE_MODEL", "MAX_USD", "RUN_HOURS"]) delete process.env[name];
+
+      // a run that already has a confirmed flaky test, so the Fixer calls the model straight away
+      const baseCommit = git(["rev-parse", "HEAD"], targetRepoPath);
+      createRun(runsRoot, { runId: "run-1", runHours: 0.02, maxUsd: 1, model: "openai:gpt-4o-mini", fakeModel: false, baseCommit, targetRepoPath });
+      const queue = new QueueStore(join(runsRoot, "run-1", "queue.sqlite"));
+      queue.registerCandidate("Tests\\FooTest::t");
+      queue.confirmFlaky("Tests\\FooTest::t", { flakeRate: 0.2, category: "race", notes: "n" });
+      queue.close();
+
+      const previousExitCode = process.exitCode;
+      try {
+        await main(["--resume", "run-1"]);
+        expect(process.exitCode).toBe(1);
+      } finally {
+        process.exitCode = previousExitCode;
+        provider.closeAllConnections();
+        provider.close();
+      }
+
+      expect(calls).toBe(1);
+      expect(loadRun(runsRoot, "run-1").stopReason).toBe("model_key_rejected");
+      const events = readEventLines(join(runsRoot, "run-1", "events.jsonl"));
+      const failed = events.filter((e) => e.type === "run_failed");
+      expect(failed).toHaveLength(1);
+      expect(failed[0]!.detail).toMatch(/^reason=model_key_rejected role=fixer openai rejected the API key \(HTTP 401\): OPENAI_API_KEY /);
+      expect(events.filter((e) => e.type === "worker_started")).toHaveLength(2);
+      expect(events.some((e) => e.type === "worker_restarted")).toBe(false);
+      for (const file of ["run-1/events.jsonl", "run-1/run.json", "run-1/morning-report.md", "night-shift.log"]) {
+        expect(readFileSync(join(runsRoot, file), "utf8")).not.toContain(key);
+      }
+    },
+    60_000
   );
 
   it(

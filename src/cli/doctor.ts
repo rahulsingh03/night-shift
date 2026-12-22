@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig, NIGHTSHIFT_PACKAGE_ROOT, type NightShiftConfig } from "../config/env.js";
 import { loadRepoDotenv } from "../config/loadDotenv.js";
+import { explainModelStatus, modelErrorText, modelHttpStatus, modelKeyEnvVar, pingModel } from "../supervisor/modelKey.js";
 import { redisPing } from "../supervisor/redisPing.js";
 import { configureWorkRoot, workRoot } from "../workspace/workRoot.js";
 import { redactSecrets } from "../testrunner/spawnWithTimeout.js";
@@ -31,9 +32,12 @@ export interface DoctorDeps {
   readonly runCommand: (command: string, args: readonly string[], env?: Readonly<Record<string, string>>) => CommandResult;
   readonly redisPing: (host: string, port: number) => Promise<string>;
   readonly mysqlProbeScript: string;
+  /** Makes one tiny model call; rejects with the provider's error. */
+  readonly pingModel: (model: string) => Promise<void>;
 }
 
 const MIN_NODE = [22, 18, 0] as const;
+const MAX_MODEL_ERROR_CHARS = 300;
 
 export function nodeVersionAtLeast(version: string, min: readonly number[] = MIN_NODE): boolean {
   const parts = version.replace(/^v/, "").split(".").map((part) => Number.parseInt(part, 10) || 0);
@@ -43,12 +47,6 @@ export function nodeVersionAtLeast(version: string, min: readonly number[] = MIN
     if (have !== want) return have > want;
   }
   return true;
-}
-
-/** The env var a provider-prefixed model id needs, e.g. "openai:gpt-4o" -> OPENAI_API_KEY. */
-export function modelKeyEnvVar(model: string): string {
-  const provider = model.split(":")[0] ?? model;
-  return `${provider.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_API_KEY`;
 }
 
 function defaultRunCommand(command: string, args: readonly string[], env?: Readonly<Record<string, string>>): CommandResult {
@@ -62,6 +60,7 @@ export const DEFAULT_DOCTOR_DEPS: DoctorDeps = {
   nodeVersion: process.version,
   runCommand: defaultRunCommand,
   redisPing,
+  pingModel,
   mysqlProbeScript: join(NIGHTSHIFT_PACKAGE_ROOT, "php", "doctor-mysql-probe.php"),
 };
 
@@ -133,6 +132,28 @@ function modelKeyCheck(config: NightShiftConfig, env: NodeJS.ProcessEnv): Doctor
   };
 }
 
+function modelCallHint(status: number | null, keyVar: string): string {
+  if (status === 401) return `Set ${keyVar} to a valid key, or run with --fake-model.`;
+  if (status === 402) return "Add credit to that account, or run with --fake-model.";
+  if (status === 403) return `Give the key in ${keyVar} access to this model, or change OMEGA_MODEL.`;
+  return "Check OMEGA_MODEL and your network, then run the doctor again.";
+}
+
+/** One tiny real call: a key can be set and still be revoked, out of credit or barred from the model. */
+async function modelCallCheck(config: NightShiftConfig, env: NodeJS.ProcessEnv, deps: DoctorDeps): Promise<DoctorCheck> {
+  const name = "model call";
+  if (config.fakeModel) return { name, ok: true, detail: "skipped (fake-model)", hint: "" };
+  const model = config.omegaModel ?? "";
+  try {
+    await deps.pingModel(model);
+    return { name, ok: true, detail: `${model} answered`, hint: "" };
+  } catch (error) {
+    const status = modelHttpStatus(error);
+    const detail = explainModelStatus(status, model) ?? `${model} failed: ${firstLine(modelErrorText(error, model, env)).slice(0, MAX_MODEL_ERROR_CHARS)}`;
+    return { name, ok: false, detail, hint: modelCallHint(status, modelKeyEnvVar(model)) };
+  }
+}
+
 /** Runs every check in order. Config problems (target path, protected-path rule) are reported, not thrown. */
 export async function runDoctor(env: NodeJS.ProcessEnv = process.env, deps: DoctorDeps = DEFAULT_DOCTOR_DEPS, nightShiftRoot?: string): Promise<DoctorCheck[]> {
   const checks: DoctorCheck[] = [
@@ -174,7 +195,9 @@ export async function runDoctor(env: NodeJS.ProcessEnv = process.env, deps: Doct
   checks.push(mysqlCheck(config, deps));
   checks.push(await redisCheck(config, deps));
   checks.push(workRootCheck(config));
-  checks.push(modelKeyCheck(config, env));
+  const modelKey = modelKeyCheck(config, env);
+  checks.push(modelKey);
+  if (modelKey.ok) checks.push(await modelCallCheck(config, env, deps));
   return checks;
 }
 

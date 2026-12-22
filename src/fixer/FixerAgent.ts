@@ -5,6 +5,7 @@ import { logToolDenials, type FileToolGuard } from "../tools/toolDenials.js";
 import { createGetTaskTool } from "../tools/fixerQueueTools.js";
 import { createRunTestsTool } from "../tools/testTools.js";
 import { HYPOTHESIS_PREFIX, type QueueStore } from "../queue/QueueStore.js";
+import { failOnRejectedKey } from "../supervisor/modelKey.js";
 import type { SpendLedger } from "../supervisor/spendLedger.js";
 import { withPerTaskTokenBudget } from "../supervisor/tokenBudget.js";
 
@@ -114,7 +115,7 @@ export class RealFixerAgent implements FixerAgent {
       this.options.maxTokensPerTask ?? DEFAULT_MAX_TOKENS_PER_TASK,
       this.options.providers
     );
-    const result = await runAgent(spec, prompt, budgetedRunOptions);
+    const result = await failOnRejectedKey(this.options.model, () => runAgent(spec, prompt, budgetedRunOptions));
     this.options.spendLedger?.recordRunOutput(
       this.options.workerId ?? "fixer",
       result.modelSelection?.effective ?? this.options.model,

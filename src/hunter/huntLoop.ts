@@ -1,4 +1,4 @@
-import { haltDetail, WorkerHaltedError } from "../supervisor/workerHalt.js";
+import { haltDetail, ModelKeyRejectedError, WorkerHaltedError } from "../supervisor/workerHalt.js";
 import { isInfrastructureFailure } from "../testrunner/infrastructureFailure.js";
 import type { HunterContext } from "./runHunter.js";
 import {
@@ -101,7 +101,8 @@ function defaultSleep(ms: number): Promise<void> {
  *
  * Any other error (a queue state-machine error, a bug in post-processing) never kills the worker:
  * it is logged as `cycle_error` and the loop continues. Only `maxConsecutiveCycleErrors` (5) in a
- * row, with no successful cycle or task post-processing in between, halt the worker.
+ * row, with no successful cycle or task post-processing in between, halt the worker. The exception is
+ * a rejected model key, which halts it at once.
  */
 export async function runHuntLoop(
   ctx: HunterContext,
@@ -156,6 +157,9 @@ export async function runHuntLoop(
       if (post.errors > 0 && post.succeeded === 0) countCycleErrors(post.errors, post.lastError ?? "task post-processing failed");
       else consecutiveCycleErrors = 0;
     } catch (error) {
+      if (error instanceof ModelKeyRejectedError) {
+        ctx.events.write({ agent: "hunter", task: null, type: "worker_halted", detail: haltDetail(error.message, error.providerMessage) });
+      }
       if (error instanceof WorkerHaltedError) throw error;
       if (!(error instanceof InfrastructureFailureError)) {
         // Unexpected (e.g. a queue state-machine error): logged and survived, never fatal on its own.

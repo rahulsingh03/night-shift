@@ -1,3 +1,4 @@
+import { haltDetail, ModelKeyRejectedError } from "../supervisor/workerHalt.js";
 import { runFixerStep, type FixerStepResult } from "./regressionWatch.js";
 import type { FixerContext } from "./runFixer.js";
 
@@ -21,7 +22,8 @@ export interface FixLoopOptions {
 /**
  * The Fixer worker's loop: one step after another until `shouldStop()`. Infrastructure failures in a
  * row back off exponentially, up to a minute. During an outage it claims nothing (a claim would run
- * the agent, and spend tokens, only to fail the same way) until the services answer again.
+ * the agent, and spend tokens, only to fail the same way) until the services answer again. A rejected
+ * model key ends the loop at once: it is logged as worker_halted and rethrown.
  */
 export async function runFixLoop(ctx: FixerContext, shouldStop: () => boolean, options: FixLoopOptions = {}): Promise<void> {
   const step = options.step ?? runFixerStep;
@@ -62,7 +64,12 @@ export async function runFixLoop(ctx: FixerContext, shouldStop: () => boolean, o
     }
 
     ctx.queue.reclaimExpiredLeases();
-    const result = await step(ctx);
+    const result = await step(ctx).catch((error: unknown) => {
+      if (error instanceof ModelKeyRejectedError) {
+        ctx.events.write({ agent: "fixer", task: null, type: "worker_halted", detail: haltDetail(error.message, error.providerMessage) });
+      }
+      throw error;
+    });
     if (result.outcome === "waiting_for_infrastructure") {
       inOutage = true;
       await waitForInfrastructure(result.detail ?? "no detail");

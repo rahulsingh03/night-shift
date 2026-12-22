@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { EventLog } from "../events/EventLog.js";
 import { QueueStore } from "../queue/QueueStore.js";
+import { ModelKeyRejectedError } from "../supervisor/workerHalt.js";
 import { FakeHunterAgent } from "./HunterAgent.js";
 import { HunterTallyStore } from "./HunterTallyStore.js";
 import {
@@ -106,6 +107,10 @@ describe("hypothesizeForConfirmed", () => {
   });
 
   it("writes the fake agent's hypothesis onto the queue and clears the tally", async () => {
+    // a rejected key is not a per-task error to log and skip: it must reach the loop, which halts
+    const rejected = new ModelKeyRejectedError("check OPENAI_API_KEY", "401");
+    await expect(hypothesizeForConfirmed(["C::t"], queue, tallies, { hypothesize: () => Promise.reject(rejected) }, events)).rejects.toBe(rejected);
+
     await hypothesizeForConfirmed(["C::t"], queue, tallies, new FakeHunterAgent(), events);
 
     const task = queue.getByTestId("C::t");

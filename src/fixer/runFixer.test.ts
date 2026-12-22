@@ -10,6 +10,7 @@ import { PestRunner } from "../testrunner/PestRunner.js";
 import { resolvePinnedCommit } from "../workspace/isolation.js";
 import type { TestRunResult } from "../testrunner/types.js";
 import { FakeFixerAgent, type FixerAgent } from "./FixerAgent.js";
+import { ModelKeyRejectedError } from "../supervisor/workerHalt.js";
 import { InfrastructureGate } from "./infrastructureGate.js";
 import { attemptOneFix, MAX_FIX_ATTEMPTS, type FixerContext } from "./runFixer.js";
 
@@ -245,6 +246,20 @@ describe("attemptOneFix", () => {
     expect(task.notes).toMatch(/^test_not_found: /);
     const next = await attemptOneFix(baseContext(new FakeFixerAgent(), 1));
     expect(new Set([result.testId, next.testId])).toEqual(new Set(["FooTest::it is flaky", "FooTest::second"]));
+  });
+
+  it("a rejected model key gives the task back with its attempt and a clean worktree, and is rethrown", async () => {
+    const rejected = new ModelKeyRejectedError("check OPENAI_API_KEY", "401");
+    const agent: FixerAgent = {
+      attemptFix: () => {
+        writeFileSync(join(worktreePath, "tests", "FooTest.php"), "<?php // half an edit\n", "utf8");
+        return Promise.reject(rejected);
+      },
+    };
+    await expect(attemptOneFix(baseContext(agent, 0))).rejects.toBe(rejected);
+    expect(queue.getByTestId("FooTest::it is flaky")).toMatchObject({ state: "confirmed_flaky", attempts: 0, claimedBy: null });
+    expect(git(["rev-parse", "HEAD"], worktreePath)).toBe(baseCommit);
+    expect(git(["status", "--short", "--untracked-files=no"], worktreePath)).toBe("");
   });
 
   it("checks an order-dependent test's fix on the seeds that exposed it", async () => {

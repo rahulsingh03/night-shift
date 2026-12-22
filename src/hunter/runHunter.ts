@@ -10,6 +10,7 @@ import {
 import { testId as buildTestId } from "../testrunner/junit.js";
 import type { RunTestsOptions, TestCaseResult, TestRunResult } from "../testrunner/types.js";
 import { QueueStore } from "../queue/QueueStore.js";
+import { ModelKeyRejectedError } from "../supervisor/workerHalt.js";
 import type { Classification } from "./classify.js";
 import { classify, MIN_ROUNDS, ORDER_CHECK_SEEDS } from "./classify.js";
 import { HunterTallyStore } from "./HunterTallyStore.js";
@@ -229,6 +230,7 @@ export async function hypothesizeForConfirmed(
       }
       succeeded += 1;
     } catch (error) {
+      if (error instanceof ModelKeyRejectedError) throw error; // the next task would be rejected too
       errors += 1;
       const message = error instanceof Error ? error.message : String(error);
       lastError = message;

@@ -18,13 +18,13 @@ are all built and tested.**
 
 ## Judges: start here
 
-The doctor checks everything a run needs and says how to fix whatever is missing. It starts no run
-and calls no model.
+The doctor checks everything a run needs and says how to fix whatever is missing. It starts no run,
+but makes one tiny model call to prove the key works (none in fake-model mode).
 
 ```bash
 npm install
 cp .env.example .env                        # then replace the placeholders
-npm run nightshift:doctor                   # add "-- --fake-model" to skip the model key check
+npm run nightshift:doctor                   # add "-- --fake-model" to skip the model key and call
 npm run nightshift -- --fake-model          # a first run with no model calls and no spend
 ```
 
@@ -97,6 +97,7 @@ writer of the task table), and `spend.jsonl` (the cross-process spend ledger).
 | `src/cli/nightshift.ts`, `hunterWorker.ts`, `fixerWorker.ts` | The real entry points: create or resume the run, set up the worktrees, and run each role as its own `node` process. Before either worker starts, `nightshift.ts` runs each worktree's adapter `checkAvailable()` (e.g. `pest --version`) and aborts the whole run with one clear message if it fails, instead of a broken binary/cwd/PATH only surfacing as a hot-looping Hunter. |
 | `src/supervisor/workerGuard.ts` | Workers never outlive the supervisor: when its IPC channel closes or the worker gets another parent, the worker kills its running test process group, logs `worker_orphaned`, gives back a claimed task and exits. On a normal stop, a worker still busy after 4s does the same. |
 | `src/supervisor/runLock.ts` | Two pid files with the run id, pids and start times of a run's supervisor and workers. `.work/night-shift.lock` allows one run at a time, since all runs share the worktrees and test databases; `runs/<run-id>/run.lock` allows one session per run. A new run or `--resume` refuses, printing the holder's run id and pids, while any of them is alive; a lock left by a `kill -9` is ignored once they are gone. |
+| `src/supervisor/modelKey.ts` | A 401 or 403 from the model provider ends the whole run at once (`run_failed reason=model_key_rejected`, naming the env var, never the key) instead of restarting a worker. Fix the key, then `--resume`: the interrupted task keeps its attempt. |
 | `src/supervisor/workerHalt.ts` | `WORKER_HALTED_EXIT_CODE` + `WorkerHaltedError`: the one signal a worker process uses to tell the supervisor "I gave up on purpose, never restart me" — distinct from any other nonzero exit code, which is an ordinary crash and gets restarted with backoff. |
 | `src/cli/reconcile.ts` | The pull-the-plug drill's check: no task may reach a terminal state during the dead window between a kill and the next logged event, and every terminal state must be explained by a matching event — nothing silently appears. |
 | `scripts/pull-the-plug.sh` | Starts a run, waits, `kill -9`s every Night Shift process, resumes, reconciles, and prints `PASS`/`FAIL`. |

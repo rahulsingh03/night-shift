@@ -20,6 +20,7 @@ import {
 } from "../workspace/gitOps.js";
 import { ORDER_CHECK_SEEDS } from "../hunter/classify.js";
 import { classToFilePath, DEFAULT_PSR4_MAPPINGS, type Psr4Mapping } from "./classFilePath.js";
+import { ModelKeyRejectedError } from "../supervisor/workerHalt.js";
 import type { FixerAgent } from "./FixerAgent.js";
 import type { InfrastructureGate } from "./infrastructureGate.js";
 
@@ -233,12 +234,21 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
     return finishAttempt(ctx, task, "no_source_file", `"${relativePath}" does not exist in the worktree.`);
   }
 
-  await ctx.agent.attemptFix({
-    testId: task.testId,
-    category: task.category ?? "unknown",
-    notes: task.notes ?? "",
-    flakeRate: task.flakeRate ?? 0,
-  });
+  try {
+    await ctx.agent.attemptFix({
+      testId: task.testId,
+      category: task.category ?? "unknown",
+      notes: task.notes ?? "",
+      flakeRate: task.flakeRate ?? 0,
+    });
+  } catch (error) {
+    if (error instanceof ModelKeyRejectedError) {
+      // Not the task's fault: it goes back with its attempt, ready for a --resume with a working key.
+      abandonAndCheck(ctx, task, branch);
+      ctx.queue.returnToQueueKeepingAttempt(task.id, ctx.workerId);
+    }
+    throw error;
+  }
 
   const afterSource = readFileSync(absolutePath, "utf8");
   checkIntegrity(ctx, task.testId, "before verification");

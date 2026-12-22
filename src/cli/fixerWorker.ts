@@ -6,6 +6,7 @@ import { runFixLoop } from "../fixer/fixLoop.js";
 import { isPastDeadline, loadRun } from "../supervisor/RunStore.js";
 import { buildFixerResources } from "../supervisor/buildContexts.js";
 import { guardWorker } from "../supervisor/workerGuard.js";
+import { WorkerHaltedError } from "../supervisor/workerHalt.js";
 
 /**
  * The Fixer worker process. Spawned by the supervisor with NIGHTSHIFT_RUN_ID set; every other
@@ -46,6 +47,9 @@ async function main(): Promise<void> {
   resources.events.write({ agent: "fixer", task: null, type: "worker_ready", detail: `runId=${runId}` });
   try {
     await runFixLoop(resources.context, shouldStop);
+  } catch (error) {
+    if (!(error instanceof WorkerHaltedError)) throw error;
+    process.exitCode = error.exitCode; // already logged as worker_halted; tells the supervisor not to restart
   } finally {
     resources.events.write({ agent: "fixer", task: null, type: "worker_stopping", detail: "loop exited" });
     resources.close();
