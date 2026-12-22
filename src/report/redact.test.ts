@@ -33,3 +33,21 @@ describe("makeRedactor", () => {
     expect(redactDeep({ a: ["hunter2pw", 3, null], b: { c: "/home/u/x" } }, redact)).toEqual({ a: ["[redacted]", 3, null], b: { c: "~/x" } });
   });
 });
+
+describe("makeRedactor in public mode (text that leaves the machine)", () => {
+  const pub = makeRedactor({ env: {}, repoRoots: ["/home/u/programs/drop2"], home: "/home/u", extraSecrets: ["devuser", "my-laptop", "ab"], publicMode: true });
+
+  it("removes every absolute or home path, IPs, connection strings, DB details, user and host names", () => {
+    expect(pub("at /Users/someone/app/x.php:3 and /private/tmp/run and /home/u/notes.txt")).toBe("at [path] and [path] and [path]");
+    expect(pub("see ~/notes/private.txt")).toBe("see [path]");
+    expect(pub("C:\\Users\\me\\x.txt")).toBe("[path]");
+    expect(pub("(Connection: mysql, Host: 127.0.0.1, Port: 3306, Database: nightshift_test_fixer, Username: root)")).toBe("(Connection: mysql, Host: [redacted], Port: 3306, Database: [redacted], Username: [redacted])");
+    expect(pub("mysql://admin:pw@db.internal/app")).toBe("[redacted connection]/app");
+    expect(pub("run by devuser on my-laptop")).toBe("run by [redacted] on [redacted]");
+  });
+
+  it("keeps repo-relative paths, model names and ordinary text", () => {
+    expect(pub("at /home/u/programs/drop2/backend/tests/A.php:3")).toBe("at backend/tests/A.php:3");
+    expect(pub("openrouter:qwen/qwen4-35b-a3b failed 4 of 10 (ab)")).toBe("openrouter:qwen/qwen4-35b-a3b failed 4 of 10 (ab)");
+  });
+});

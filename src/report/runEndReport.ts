@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { EventInput } from "../events/EventLog.js";
 import { generateReport, type GenerateOptions, type GenerateResult } from "./generateReport.js";
 import { makeRedactor } from "./redact.js";
+import type { ReportData } from "./reportData.js";
 
 export interface RunEndReportOptions {
   readonly runsRoot: string;
@@ -16,7 +17,8 @@ export interface RunEndReportOptions {
   readonly generate?: (options: GenerateOptions) => GenerateResult;
 }
 
-export type RunEndReport = { readonly ok: true; readonly url: string } | { readonly ok: false; readonly reason: string };
+/** On success, `data` is the exact (redacted) data embedded in the HTML, for the Discord message. */
+export type RunEndReport = { readonly ok: true; readonly url: string; readonly data: ReportData } | { readonly ok: false; readonly reason: string };
 
 /**
  * The supervisor's last step when a run ends (deadline, stop or failure): writes the HTML report and
@@ -37,7 +39,7 @@ export function reportAtRunEnd(options: RunEndReportOptions): RunEndReport {
       allowRunning: true,
     });
     options.events.write({ agent: "supervisor", task: null, type: "report_ready", detail: `path=${result.reportUrl}` });
-    return { ok: true, url: result.reportUrl };
+    return { ok: true, url: result.reportUrl, data: result.data };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const firstLine = message.split("\n").find((line) => line.trim().length > 0)?.trim() ?? "unknown error";

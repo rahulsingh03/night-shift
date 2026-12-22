@@ -317,8 +317,8 @@ command still succeeds and you open the link yourself.
 report, and it is rewritten every time a report is made. The report is a single file with no
 server and no network requests, so it opens straight from disk, even offline.
 
-Other options: `--notify` also posts a short summary to `DISCORD_WEBHOOK_URL` or
-`SLACK_WEBHOOK_URL`; `--out <dir>` writes the report somewhere else (needed for a run that is still
+Other options: `--notify` also posts the report to Discord (the same message as
+[`nightshift:notify`](#morning-report-on-discord)) and a short summary to `SLACK_WEBHOOK_URL`; `--out <dir>` writes the report somewhere else (needed for a run that is still
 running).
 
 ### The run folder
@@ -362,6 +362,65 @@ git log -p -1 nightshift/fix-<test-name>           # the fix and its diff
 Read the diff like any pull request before you merge it. If the commit also contains files Night
 Shift generates for its own test runs (`phpunit.nightshift.xml`, `.env.testing`), leave those out.
 
+### Morning report on Discord
+
+Night Shift can post the morning report to a Discord channel when a run ends.
+
+**1. Create a webhook.** In Discord: the channel's **Edit Channel** → **Integrations** →
+**Webhooks** → **New Webhook** → **Copy Webhook URL**.
+
+**2. Put it in `.env`** (never in a commit, a chat or an issue):
+
+```dotenv
+DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/...
+REPORT_URL=https://example.com/night-shift/report.html   # optional: the title links here
+```
+
+The webhook URL is a **secret**: anyone who has it can post to your channel. Night Shift never
+prints it, logs it, or puts it in events, reports or error messages, and it refuses any URL that
+doesn't start with `https://discord.com/api/webhooks/` (or `discordapp.com`).
+
+**3. That's it.** When a run ends, right after writing its report, the supervisor posts it and logs
+`notify_sent channel=discord`. To send (or resend) by hand:
+
+```bash
+npm run nightshift:notify                    # the newest run
+npm run nightshift:notify -- <run-id>        # a particular run
+npm run nightshift:notify -- --dry-run       # print the exact message, send nothing
+npm run nightshift:notify -- --no-attach     # without the two report files
+```
+
+`--dry-run` prints the exact JSON that would be sent, with the webhook shown as `<redacted>`.
+
+**What the message contains.** It is built from the same data as the HTML report, so the numbers
+always match:
+
+- one plain line: *Night Shift finished a watch on drop2: run-…*;
+- **Morning report**: the report's headline sentence, then Watched, Found, Fixed (fixes with no code
+  change counted separately), Needs you, Ghosts, Regressions, Crashes/restarts, Model, Spend
+  (including "spend unknown") and both commits. Green when nothing needs you, amber when something
+  does, red when the run failed;
+- **Needs you first**: up to 5 tests, each with its reason and the next step, then "+N more in the
+  report";
+- **Not so good**, always there: model errors, infrastructure failures, low-confidence fixes, spend
+  you can't trust, how many tests the verifier ignored, and a note on planted tests;
+- the HTML report and `morning-report.md` as attachments, each only if it is under 8 MB (a file left
+  out is named in the message).
+
+No diffs, paths, user or host names, database details or keys are sent, and nobody is ever pinged:
+mentions are switched off, even if a test name contains `@everyone`.
+
+**If it fails.** A message that can't be sent never changes how the run ended or its exit status.
+The run logs `notify_failed reason=...` (for example `Discord answered HTTP 401`) in `events.jsonl`
+and `runs/night-shift.log`, and you can resend with `npm run nightshift:notify`. Rate limits (HTTP
+429) are retried up to 3 times and server errors twice; each request times out after 15 seconds.
+Without `DISCORD_WEBHOOK_URL`, nothing is sent at the end of a run, and `nightshift:notify` says so
+and exits 1.
+
+<!-- Screenshot placeholder: add docs/screenshots/discord-morning-report.png and replace this comment with
+     ![The morning report in Discord](docs/screenshots/discord-morning-report.png) -->
+_Screenshot of the Discord message: not taken yet._
+
 ---
 
 ## Commands
@@ -376,6 +435,7 @@ Shift generates for its own test runs (`phpunit.nightshift.xml`, `.env.testing`)
 | `npm run pull-the-plug -- [wait-seconds]` | A crash drill: starts a run, `kill -9`s every process, resumes, and prints `PASS` or `FAIL`. |
 | `npm run reconcile -- <run-id> <kill-time>` | The check the drill uses: no task may change state while no process was alive. |
 | `npm run nightshift:report -- [run-id] [--open]` | Writes the HTML report for a run (default: the newest) and prints a clickable link to it. See [Open the report](#open-the-report). |
+| `npm run nightshift:notify -- [run-id] [--dry-run] [--no-attach]` | Posts a run's report (default: the newest) to Discord. See [Morning report on Discord](#morning-report-on-discord). |
 
 To stop a run, press **Ctrl-C** (or send `SIGTERM`). The workers finish or give back their current
 task, the run is marked stopped, and the morning report is written.

@@ -45,14 +45,11 @@ export interface NotifyResult {
 }
 
 /**
- * Posts the summary to DISCORD_WEBHOOK_URL and/or SLACK_WEBHOOK_URL. The URLs are secrets: they are
- * never printed or returned, and a failure reports only the service and the HTTP status.
+ * Posts the plain-text summary to SLACK_WEBHOOK_URL. (Discord gets the richer message built in
+ * discord.ts.) The URL is a secret: never printed or returned; a failure reports only the HTTP status.
  */
 export async function postNotifications(env: NodeJS.ProcessEnv, summary: string, fetchImpl: FetchLike): Promise<NotifyResult[]> {
-  const targets: { service: NotifyResult["service"]; url: string | undefined; body: Record<string, string> }[] = [
-    { service: "Discord", url: env.DISCORD_WEBHOOK_URL?.trim(), body: { content: summary } },
-    { service: "Slack", url: env.SLACK_WEBHOOK_URL?.trim(), body: { text: summary } },
-  ];
+  const targets: { service: NotifyResult["service"]; url: string | undefined; body: Record<string, string> }[] = [{ service: "Slack", url: env.SLACK_WEBHOOK_URL?.trim(), body: { text: summary } }];
   const results: NotifyResult[] = [];
   for (const target of targets) {
     if (!target.url) continue;

@@ -9,6 +9,7 @@ import { resolveResumeSettings, runSettingsOf, workerEnv } from "../config/runSe
 import { assertUnderWorkRoot, configureWorkRoot } from "../workspace/workRoot.js";
 import { REPORT_ROLES, writeMorningReport } from "../report/morningReport.js";
 import { reportAtRunEnd } from "../report/runEndReport.js";
+import { notifyAtRunEnd } from "../report/runEndNotify.js";
 import { loadRepoDotenv } from "../config/loadDotenv.js";
 import { firstLines } from "../events/errorText.js";
 import { EventLog } from "../events/EventLog.js";
@@ -56,6 +57,16 @@ export function failureBanner(runId: string, stopReason: string | null, reason: 
 function printRunEndReport(result: ReturnType<typeof reportAtRunEnd>): void {
   if (result.ok) console.log(`Report ready:\n  ${result.url}`);
   else console.log(`HTML report not written (${result.reason}); logged as report_failed. Retry with npm run nightshift:report.`);
+}
+
+/** The run's last steps: the HTML report, then (only if DISCORD_WEBHOOK_URL is set) the Discord message. Never throws. */
+async function reportAndNotify(config: NightShiftConfig, env: NodeJS.ProcessEnv, runId: string, events: EventLog): Promise<void> {
+  const report = reportAtRunEnd({ runsRoot: config.runsRoot, runId, env, nightShiftRoot: NIGHTSHIFT_PACKAGE_ROOT, workRoot: config.workRoot, events });
+  printRunEndReport(report);
+  const notified = await notifyAtRunEnd({ runsRoot: config.runsRoot, runId, env, data: report.ok ? report.data : null, events });
+  if (notified.status === "sent") console.log("Morning report posted to Discord.");
+  else if (notified.status === "skipped") console.log(`${notified.reason}.`);
+  else if (notified.status === "failed") console.log(`Discord message not sent (${notified.reason}); logged as notify_failed. Retry with npm run nightshift:notify.`);
 }
 
 interface ParsedArgs {
@@ -148,7 +159,7 @@ async function runSession({ config, env, runId, resumed, overridden, locks }: Se
   if (resumed?.remainingHours === 0) {
     events.write({ agent: "supervisor", task: null, type: "run_stopped", detail: "deadline_reached" });
     writeMorningReport(config.runsRoot, runId);
-    printRunEndReport(reportAtRunEnd({ runsRoot: config.runsRoot, runId, env, nightShiftRoot: NIGHTSHIFT_PACKAGE_ROOT, workRoot: config.workRoot, events }));
+    await reportAndNotify(config, env, runId, events);
     console.log(
       `Night Shift run ${runId} stopped: deadline_reached. Nothing was resumed: its ${record.runHours} active hours are already used up ` +
         `(${resumed.activeHours.toFixed(2)} h run so far). Start a new run instead.`
@@ -278,8 +289,8 @@ async function runSession({ config, env, runId, resumed, overridden, locks }: Se
   const report = writeMorningReport(config.runsRoot, runId);
   const health = REPORT_ROLES.map((role) => `${role}: ${report.workers[role].crashes} crashes, ${report.workers[role].restarts} restarts`);
   console.log(`Morning report: runs/${runId}/morning-report.md (${health.join("; ")})`);
-  // Never throws: a report that cannot be written is only logged (report_failed), and the exit status below is unchanged.
-  printRunEndReport(reportAtRunEnd({ runsRoot: config.runsRoot, runId, env, nightShiftRoot: NIGHTSHIFT_PACKAGE_ROOT, workRoot: config.workRoot, events }));
+  // Never throws: a report or notification that fails is only logged (report_failed, notify_failed), and the exit status below is unchanged.
+  await reportAndNotify(config, env, runId, events);
   const stopReason = supervisor.getStopReason();
   if (isFailedStopReason(stopReason)) {
     process.stderr.write(failureBanner(runId, stopReason, supervisor.getFailureDetail(), supervisor.getLastError()));

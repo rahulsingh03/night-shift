@@ -27,7 +27,24 @@ export interface RedactorInput {
   readonly repoRoots: readonly string[];
   /** Defaults to the OS home directory; anything left under it is shown as `~/...`. */
   readonly home?: string;
+  /** More literal strings to remove (e.g. the user and host names); ignored when shorter than 4 characters. */
+  readonly extraSecrets?: readonly string[];
+  /**
+   * For text that leaves the machine (chat messages): also removes every absolute or home path, IP
+   * addresses, connection strings and `Host:`/`Database:`-style DB details.
+   */
+  readonly publicMode?: boolean;
 }
+
+/** Applied after the patterns above, in public mode only. */
+const PUBLIC_PATTERNS: readonly [RegExp, string][] = [
+  [/\b[a-z][a-z0-9+.-]{1,20}:\/\/[^\s/@]{1,200}@[^\s/]{1,200}/gi, "[redacted connection]"],
+  [/(?<![\w.~:/-])\/(?:Users|home|root|private|var|tmp|opt|mnt|Volumes|srv|etc)(?:\/[^\s"'`<>()|,;]{0,300})?/g, "[path]"],
+  [/(?<![\w.])~\/[^\s"'`<>()|,;]{0,300}/g, "[path]"],
+  [/\b[A-Za-z]:\\[^\s"'`<>|]{0,300}/g, "[path]"],
+  [/\b\d{1,3}(?:\.\d{1,3}){3}\b/g, "[host]"],
+  [/\b(Host|Database|Username|User)(:\s{0,2})[^\s,)]{1,200}/g, `$1$2${REDACTED}`],
+];
 
 export type Redactor = (text: string) => string;
 
@@ -46,7 +63,9 @@ export function makeRedactor(input: RedactorInput): Redactor {
   const secrets = Object.entries(input.env)
     .filter(([name, value]) => SECRET_ENV_NAME.test(name) && typeof value === "string" && value.length >= 4)
     .map(([, value]) => value as string)
+    .concat((input.extraSecrets ?? []).filter((value) => value.length >= 4))
     .sort((a, b) => b.length - a.length);
+  const publicPatterns = input.publicMode ? PUBLIC_PATTERNS : [];
   const roots = [...new Set(input.repoRoots.filter((root) => root.length > 1).map(trimTrailingSlashes))].sort((a, b) => b.length - a.length);
   const home = trimTrailingSlashes(input.home ?? homedir());
   const rootPatterns = roots.map((root) => [new RegExp(`${escapeRegExp(root)}(?![\\w.-])(/)?`, "g"), basename(root)] as const);
@@ -58,6 +77,7 @@ export function makeRedactor(input: RedactorInput): Redactor {
     for (const [pattern, replacement] of SECRET_PATTERNS) out = out.replace(pattern, replacement);
     for (const [pattern, name] of rootPatterns) out = out.replace(pattern, (_match, slash: string | undefined) => (slash ? "" : name));
     if (homePattern) out = out.replace(homePattern, "~");
+    for (const [pattern, replacement] of publicPatterns) out = out.replace(pattern, replacement);
     return out;
   };
 }

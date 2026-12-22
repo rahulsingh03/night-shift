@@ -9,6 +9,8 @@ import { newestRunId } from "../report/latestReport.js";
 import { buildNotifySummary, postNotifications, type FetchLike } from "../report/notify.js";
 import { openInBrowser, type OpenResult } from "../report/openReport.js";
 import { makeRedactor } from "../report/redact.js";
+import { buildDiscordPayload, planAttachments, readAttachments, sendDiscord, validateWebhookUrl, type SendOptions } from "../report/discord.js";
+import type { ReportData } from "../report/reportData.js";
 import { configureWorkRoot } from "../workspace/workRoot.js";
 
 const USAGE = "usage: npm run nightshift:report -- [run-id] [--open] [--notify] [--out <dir>] [--runs-root <dir>]   (default run: the newest)";
@@ -50,6 +52,18 @@ export interface ReportDeps {
   readonly log: (line: string) => void;
   /** Opens a file:// URL; may fail or throw, which is never fatal. */
   readonly open?: (url: string) => Promise<OpenResult>;
+  /** Tests only: how the Discord message is sent. */
+  readonly discord?: SendOptions;
+}
+
+/** The same Discord message as nightshift:notify, from the report just written. Returns a line to print. */
+async function postDiscord(env: NodeJS.ProcessEnv, runsRoot: string, runId: string, data: ReportData, send: SendOptions | undefined): Promise<string> {
+  const webhook = validateWebhookUrl(env.DISCORD_WEBHOOK_URL);
+  if (!webhook.ok) return `Discord: ${webhook.reason}.`;
+  const attachments = planAttachments(runsRoot, runId, true);
+  const payload = buildDiscordPayload(data, { env, attachments, reportUrl: env.REPORT_URL });
+  const result = await sendDiscord(webhook.url, payload, readAttachments(attachments), send);
+  return result.ok ? "Discord: morning report posted." : `Discord: not sent (${result.reason}).`;
 }
 
 async function tryOpen(url: string, open: NonNullable<ReportDeps["open"]>): Promise<string | null> {
@@ -89,6 +103,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv, deps
       if (!env.DISCORD_WEBHOOK_URL?.trim() && !env.SLACK_WEBHOOK_URL?.trim()) {
         log("--notify: neither DISCORD_WEBHOOK_URL nor SLACK_WEBHOOK_URL is set; nothing was sent.");
       } else {
+        if (env.DISCORD_WEBHOOK_URL?.trim()) log(await postDiscord(env, runsRoot, runId, result.data, deps.discord));
         const summary = buildNotifySummary(result.data, shown(result.htmlPath));
         for (const outcome of await postNotifications(env, summary, deps.fetch)) log(outcome.message);
       }

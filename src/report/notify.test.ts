@@ -26,15 +26,15 @@ describe("buildNotifySummary", () => {
 });
 
 describe("postNotifications", () => {
-  it("posts to each configured webhook and never echoes the URL", async () => {
+  it("posts the plain summary to Slack only (Discord has its own message) and never echoes the URL", async () => {
     const calls: { url: string; body: string }[] = [];
     const fetchImpl: FetchLike = async (url, init) => {
       calls.push({ url, body: init.body });
-      return { ok: url.includes("discord"), status: url.includes("discord") ? 204 : 500 };
+      return { ok: false, status: 500 };
     };
-    const results = await postNotifications({ DISCORD_WEBHOOK_URL: HOOK, SLACK_WEBHOOK_URL: "https://hooks.slack.com/services/x" }, "hello", fetchImpl);
-    expect(calls.map((c) => JSON.parse(c.body) as unknown)).toEqual([{ content: "hello" }, { text: "hello" }]);
-    expect(results.map((r) => r.message)).toEqual(["Discord: summary posted.", "Slack: the webhook answered HTTP 500; nothing was posted."]);
+    const results = await postNotifications({ DISCORD_WEBHOOK_URL: HOOK, SLACK_WEBHOOK_URL: "https://hooks.slack.com/services/x-secret-token" }, "hello", fetchImpl);
+    expect(calls.map((c) => JSON.parse(c.body) as unknown)).toEqual([{ text: "hello" }]);
+    expect(results.map((r) => r.message)).toEqual(["Slack: the webhook answered HTTP 500; nothing was posted."]);
     expect(JSON.stringify(results)).not.toContain("secret-token");
   });
 
@@ -43,8 +43,9 @@ describe("postNotifications", () => {
       throw new TypeError(`fetch failed for ${HOOK}`);
     };
     expect(await postNotifications({}, "x", fetchImpl)).toEqual([]);
+    expect(await postNotifications({ SLACK_WEBHOOK_URL: "https://hooks.slack.com/services/x" }, "x", fetchImpl)).toEqual([{ service: "Slack", ok: false, message: "Slack: could not reach the webhook (TypeError)." }]);
     const results = await postNotifications({ DISCORD_WEBHOOK_URL: HOOK, SLACK_WEBHOOK_URL: "not-a-url" }, "x", fetchImpl);
-    expect(results.map((r) => r.message)).toEqual(["Discord: could not reach the webhook (TypeError).", "Slack: the webhook setting is not an https URL; nothing was sent."]);
+    expect(results.map((r) => r.message)).toEqual(["Slack: the webhook setting is not an https URL; nothing was sent."]);
   });
 });
 
