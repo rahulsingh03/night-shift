@@ -14,7 +14,10 @@ import { checkDiffGuard } from "./diffGuard.js";
 export type VerifierFailureReason =
   | DiffGuardRejection
   | "isolated_run_failed"
+  /** The target itself failed (or did not run) in a full-suite run, or the run failed with no failing test. */
   | "full_suite_run_failed"
+  /** A test with no failure history in this run failed in a full-suite run: the fix broke something. */
+  | "new_failure_outside_history"
   | "test_not_found"
   /** A run never really ran the tests (DB/driver connectivity, spawn error, no cases): says nothing about the fix. */
   | "infrastructure_failure";
@@ -36,6 +39,10 @@ export interface VerifierResult {
   readonly knownBrokenExcluded?: readonly string[];
   /** Tests known to be flaky (VerifierOptions.ignoredFlaky) that failed in the full-suite stage and were ignored. */
   readonly ignoredFlaky?: readonly string[];
+  /** Full-suite runs in which the target itself passed. */
+  readonly targetPasses?: number;
+  /** The target's own status in each full-suite run made: passed, failed, error, skipped, or missing (it did not run). */
+  readonly targetResults?: readonly string[];
 }
 
 export interface VerifierOptions {
@@ -60,9 +67,9 @@ export interface VerifierOptions {
    */
   readonly knownBroken?: readonly string[];
   /**
-   * Other tests known to fail on their own: a full-suite run whose only failures are these (or
-   * known_broken) passes. The test being fixed is never ignored, even if listed. Asked again at each
-   * failing run, because the Hunter keeps confirming tests while a fix is being verified.
+   * Every other test with a failure history in this run (verifier/ignoreSet.ts): its failures in the
+   * full suite say nothing about the fix. Asked again at every full-suite run with such a failure,
+   * because the Hunter keeps finding tests while a fix is being verified. The target is never ignored.
    */
   readonly ignoredFlaky?: () => readonly string[];
 }
@@ -178,7 +185,14 @@ export class Verifier {
     const knownBroken = this.options.knownBroken ? new Set(this.options.knownBroken.filter((id) => id !== testIdValue)) : null;
     const knownBrokenExcluded = new Set<string>();
     const ignoredFlaky = new Set<string>();
+    const targetResults: string[] = [];
     let fullSuitePasses = 0;
+    const report = (): Pick<VerifierResult, "knownBrokenExcluded" | "ignoredFlaky" | "targetPasses" | "targetResults"> => ({
+      knownBrokenExcluded: sorted(knownBrokenExcluded),
+      ignoredFlaky: sorted(ignoredFlaky),
+      targetPasses: targetResults.filter((status) => status === "passed").length,
+      targetResults: [...targetResults],
+    });
     for (let i = 0; i < fullSuiteTarget; i += 1) {
       const result = await this.options.runner.run({
         cwd: this.options.cwd,
@@ -195,33 +209,43 @@ export class Verifier {
           fullSuitePasses,
         }, this.options.env);
       }
-      const failing = [...failingTestIds(result.cases)];
-      for (const id of failing) if (knownBroken?.has(id)) knownBrokenExcluded.add(id);
-      const notBroken = failing.filter((id) => !knownBroken?.has(id));
-      const flakyNow = new Set(notBroken.length > 0 ? this.options.ignoredFlaky?.() : []);
-      flakyNow.delete(testIdValue);
-      for (const id of notBroken) if (flakyNow.has(id)) ignoredFlaky.add(id);
-      const unexpected = notBroken.filter((id) => !flakyNow.has(id));
-      // Without a baseline the exit code decides, unless every failure behind it is an ignored one.
-      const passed = knownBroken ? unexpected.length === 0 : result.exitCode === 0 || (failing.length > 0 && unexpected.length === 0);
-      if (passed) {
-        fullSuitePasses += 1;
-      } else {
-        const why = knownBroken
-          ? `${unexpected.length} failure(s) outside known_broken: ${unexpected.slice(0, MAX_LISTED_FAILURES).join(", ")}`
-          : `exited ${result.exitCode}`;
-        return {
-          ok: false,
-          reason: "full_suite_run_failed",
-          detail: `full-suite random-order run ${i + 1}/${fullSuiteTarget} ${why}.`,
-          isolatedRuns: isolatedTarget,
-          isolatedPasses,
-          fullSuiteRuns: i + 1,
-          fullSuitePasses,
-          knownBrokenExcluded: sorted(knownBrokenExcluded),
-          ignoredFlaky: sorted(ignoredFlaky),
-        };
+      // The target is judged on its own: it must pass in every run, whatever else fails around it.
+      const target = result.cases.find((testCase) => buildTestId(testCase) === testIdValue);
+      targetResults.push(target?.status ?? "missing");
+      const others = [...failingTestIds(result.cases)].filter((id) => id !== testIdValue);
+      for (const id of others) if (knownBroken?.has(id)) knownBrokenExcluded.add(id);
+      const notBroken = others.filter((id) => !knownBroken?.has(id));
+      // Recomputed for each run: a test the Hunter found a minute ago is in it now.
+      const history = new Set(notBroken.length > 0 ? this.options.ignoredFlaky?.() : []);
+      history.delete(testIdValue);
+      for (const id of notBroken) if (history.has(id)) ignoredFlaky.add(id);
+      const newFailures = notBroken.filter((id) => !history.has(id));
+
+      const run = `full-suite random-order run ${i + 1}/${fullSuiteTarget} seed=${seedBase + i}`;
+      const failed = (reason: VerifierFailureReason, why: string): VerifierResult => ({
+        ok: false,
+        reason,
+        detail: `${run}: ${why}.`,
+        isolatedRuns: isolatedTarget,
+        isolatedPasses,
+        fullSuiteRuns: i + 1,
+        fullSuitePasses,
+        ...report(),
+      });
+      if (target?.status !== "passed") {
+        const why = target ? `the target ${target.status}: ${target.message ?? "no message"}` : "the target did not run";
+        return failed("full_suite_run_failed", why);
       }
+      if (newFailures.length > 0) {
+        const listed = newFailures.slice(0, MAX_LISTED_FAILURES).join(", ");
+        const more = newFailures.length > MAX_LISTED_FAILURES ? ` (+${newFailures.length - MAX_LISTED_FAILURES} more)` : "";
+        return failed("new_failure_outside_history", `${newFailures.length} test(s) with no failure history in this run failed: ${listed}${more}`);
+      }
+      // Without a baseline, a failing exit code must be explained by a failing test.
+      if (!knownBroken && result.exitCode !== 0 && others.length === 0) {
+        return failed("full_suite_run_failed", `exited ${result.exitCode} with no failing test`);
+      }
+      fullSuitePasses += 1;
     }
 
     return {
@@ -230,8 +254,7 @@ export class Verifier {
       isolatedPasses,
       fullSuiteRuns: fullSuiteTarget,
       fullSuitePasses,
-      knownBrokenExcluded: sorted(knownBrokenExcluded),
-      ignoredFlaky: sorted(ignoredFlaky),
+      ...report(),
     };
   }
 }

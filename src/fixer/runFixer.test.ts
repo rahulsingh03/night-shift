@@ -10,7 +10,8 @@ import { PestRunner } from "../testrunner/PestRunner.js";
 import { resolvePinnedCommit } from "../workspace/isolation.js";
 import type { TestRunResult } from "../testrunner/types.js";
 import { OmegaFinalResponseRequiredError } from "@future-agi/omega-core";
-import { FakeFixerAgent, type FixerAgent, type FixInput } from "./FixerAgent.js";
+import { scriptedModel } from "@future-agi/omega-core/testing";
+import { FakeFixerAgent, RealFixerAgent, type FixerAgent, type FixInput } from "./FixerAgent.js";
 import { ModelKeyRejectedError } from "../supervisor/workerHalt.js";
 import { InfrastructureGate } from "./infrastructureGate.js";
 import { attemptOneFix, MAX_FIX_ATTEMPTS, type FixerContext } from "./runFixer.js";
@@ -385,15 +386,95 @@ describe("attemptOneFix", () => {
       fillQueue();
       const runner = runnerOf((fullSuite) => result(fullSuite ? ["queued", "ordered", "human"] : []));
       expect(await attemptOneFix(baseContext(new FakeFixerAgent(), 0, { runner }))).toMatchObject({ outcome: "fixed", testId: TARGET });
-      expect(logged("verified")[0]!.detail).toContain('ignoredFlaky=["FooTest::human","FooTest::ordered","FooTest::queued"]');
+      expect(logged("verified")[0]!.detail).toContain('targetPassed=1/1 targetRuns=[passed] ignoredFlaky=3 ["FooTest::human","FooTest::ordered","FooTest::queued"]');
     });
 
-    it.each(["it is flaky", "new"])("still rejects the fix when %j fails in the full suite", async (name) => {
+    it.each([
+      ["it is flaky", "full_suite_run_failed"],
+      ["new", "new_failure_outside_history"],
+    ])("still rejects the fix when %j fails in the full suite (%s)", async (name, reason) => {
       fillQueue();
       const runner = runnerOf((fullSuite) => result(fullSuite ? ["queued", name] : []));
       const attempt = await attemptOneFix(baseContext(new FakeFixerAgent(), 0, { runner }));
       expect(attempt).toMatchObject({ outcome: "retrying", testId: TARGET });
-      expect(attempt.detail).toContain("full_suite_run_failed");
+      expect(attempt.detail).toContain(reason);
+      if (name === "new") expect(attempt.detail).toContain("FooTest::new");
+    });
+
+    describe("the ignore set: Hunter failure history plus the queue in any state past candidate", () => {
+      const OTHERS = ["a", "b", "c", "d", "e", "f", "g"];
+      /** A full suite with the target and OTHERS; `failing` fail, everything else passes. */
+      const suite = (failing: readonly string[]): TestRunResult => ({
+        exitCode: failing.length > 0 ? 1 : 0,
+        timedOut: false,
+        cases: ["it is flaky", ...OTHERS].map((name) => ({ classname: "FooTest", name, status: failing.includes(name) ? ("failed" as const) : ("passed" as const) })),
+        output: "",
+        stderr: "",
+        durationMs: 1,
+        command: "fake",
+      });
+      const ids = (names: readonly string[]): string[] => names.map((name) => `FooTest::${name}`);
+      /** The real Fixer agent, driven by a scripted model that only reads the test and says it is done. */
+      const scriptedFixer = (): RealFixerAgent => {
+        const model = scriptedModel({
+          turns: [{ content: "", toolCalls: [{ id: "c1", name: "read_file", arguments: { path: "tests/FooTest.php" } }] }, "Done."],
+        });
+        return new RealFixerAgent({ model: model.id, providers: [model], appPath: worktreePath, store: queue });
+      };
+
+      it("unrelated flaky failures never fail the attempt: history, fixing, fixed and broken tests are ignored; the log lists a count and 5 names", async () => {
+        for (const name of ["e", "f", "g"]) queue.registerCandidate(`FooTest::${name}`);
+        queue.markBroken("FooTest::g", "always failed");
+        // e: being fixed by another Fixer; f: already fixed
+        for (const name of ["e", "f"]) queue.confirmFlaky(`FooTest::${name}`, { flakeRate: 0.1, category: "race", notes: "n" });
+        const target = queue.claimForFixing("setup", 60_000)!;
+        queue.markFixed(queue.claimForFixing("setup", 60_000)!.id, "setup");
+        queue.claimForFixing("other-fixer", 600_000);
+        queue.returnToQueueKeepingAttempt(target.id, "setup");
+        const runner = runnerOf((fullSuite) => suite(fullSuite ? OTHERS : []));
+
+        const attempt = await attemptOneFix(baseContext(scriptedFixer(), 0, { runner, failureHistory: () => ids(["a", "b", "c", "d"]), verifierOptions: { isolatedRuns: 1, fullSuiteRuns: 2 } }));
+
+        expect(attempt).toMatchObject({ outcome: "fixed", testId: TARGET });
+        const detail = logged("verified")[0]!.detail;
+        expect(detail).toContain(`targetPassed=2/2 targetRuns=[passed,passed] ignoredFlaky=7 ${JSON.stringify(ids(["a", "b", "c", "d", "e"]))}`);
+        expect(detail).not.toContain("FooTest::f");
+      });
+
+      it("a candidate with no recorded failure is a regression, named in the reason", async () => {
+        queue.registerCandidate("FooTest::b"); // seen by the Hunter, never failed
+        const runner = runnerOf((fullSuite) => suite(fullSuite ? ["a", "b"] : []));
+        const attempt = await attemptOneFix(baseContext(scriptedFixer(), 0, { runner, failureHistory: () => ids(["a"]) }));
+        expect(attempt).toMatchObject({ outcome: "retrying", testId: TARGET });
+        expect(attempt.detail).toContain("new_failure_outside_history");
+        expect(attempt.detail).toContain("failed: FooTest::b.");
+      });
+
+      it("a test the Hunter records a failure for during verification is ignored from then on", async () => {
+        let fullRuns = 0;
+        const runner = runnerOf((fullSuite) => {
+          if (!fullSuite) return suite([]);
+          fullRuns += 1;
+          return suite(fullRuns >= 2 ? ["c"] : []);
+        });
+        const history = (): string[] => (fullRuns >= 2 ? ids(["c"]) : []);
+        const attempt = await attemptOneFix(baseContext(scriptedFixer(), 0, { runner, failureHistory: history, verifierOptions: { isolatedRuns: 1, fullSuiteRuns: 3 } }));
+        expect(attempt).toMatchObject({ outcome: "fixed" });
+        expect(logged("verified")[0]!.detail).toContain('targetPassed=3/3 targetRuns=[passed,passed,passed] ignoredFlaky=1 ["FooTest::c"]');
+      });
+
+      it("the target failing is rejected however many other tests are ignored", async () => {
+        let fullRuns = 0;
+        const runner = runnerOf((fullSuite) => {
+          if (!fullSuite) return suite([]);
+          fullRuns += 1;
+          return suite(fullRuns === 2 ? ["it is flaky", "a"] : ["a"]);
+        });
+        const attempt = await attemptOneFix(baseContext(scriptedFixer(), 0, { runner, failureHistory: () => ids(["a", "it is flaky"]), verifierOptions: { isolatedRuns: 1, fullSuiteRuns: 3 } }));
+        expect(attempt).toMatchObject({ outcome: "retrying" });
+        expect(attempt.detail).toContain("full_suite_run_failed");
+        expect(logged("verified")[0]!.detail).toContain("targetPassed=1/2 targetRuns=[passed,failed]");
+      });
     });
 
     it("a database outage never uses an attempt: the task is released with its notes, however often it happens", async () => {
@@ -448,7 +529,7 @@ describe("attemptOneFix", () => {
       expect(event.detail).toContain("trace line 5\n… [4 more lines]");
       expect(event.detail).not.toContain("trace line 6");
       expect(followUps[i]!.detail).toBe(
-        `attempt=${i + 1}/3 reason=isolated_run_failed isolated=0/1 fullSuite=0/0; error text in the verified event at ${event.timestamp}`
+        `attempt=${i + 1}/3 reason=isolated_run_failed isolated=0/1 fullSuite=0/0 targetPassed=0/0 targetRuns=[]; error text in the verified event at ${event.timestamp}`
       );
     }
     expect(queue.getByTestId("FooTest::it is flaky")?.notes).toContain("trace line 9"); // the task keeps the full text
@@ -589,7 +670,7 @@ describe("attemptOneFix", () => {
       const ctx = baseContext(fixingAgent(), 0, { runner: new PestRunner({ pestBinary: writeEnvBrokenPestBinary() }) });
       const result = await attemptOneFix(ctx);
       expect(result.outcome).toBe("retrying");
-      expect(result.detail).toContain("full_suite_run_failed");
+      expect(result.detail).toContain("new_failure_outside_history");
     });
   });
 

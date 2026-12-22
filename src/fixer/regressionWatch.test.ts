@@ -151,7 +151,7 @@ describe("regression watch", () => {
     queue.markUnstableEnvironment(OTHER_ID, "n");
     now += 30 * MINUTE;
     expect((await recheckOneFix(context())).outcome).toBe("fix_holds");
-    expect(logged("regression_check_finished")[0]!.detail).toContain(`excluded=[${OTHER_ID}]`);
+    expect(logged("regression_check_finished")[0]!.detail).toContain(`targetPassed=3/3 targetRuns=[passed,passed,passed] ignoredFlaky=1 ${JSON.stringify([OTHER_ID])}`);
 
     respond = (options) => result(options.filter ? [foo("passed")] : [foo("passed"), failing("unknown")]);
     now += 30 * MINUTE;

@@ -108,16 +108,16 @@ describe("Verifier full-suite stage with a known_broken baseline", () => {
     const verdict = await new Verifier({ runner, cwd: "/x", isolatedRuns: 1, fullSuiteRuns: 2, knownBroken }).verify(TARGET, before, after);
 
     expect(verdict.ok).toBe(false);
-    expect(verdict.reason).toBe("full_suite_run_failed");
-    expect(verdict.detail).toContain("1 failure(s) outside known_broken: Other::fine");
+    expect(verdict.reason).toBe("new_failure_outside_history");
+    expect(verdict.detail).toContain("1 test(s) with no failure history in this run failed: Other::fine");
   });
 
   it("never excludes the test being fixed, even if it is listed as known_broken", async () => {
     const runner = new ScriptedRunner([[TARGET]]);
     const verdict = await new Verifier({ runner, cwd: "/x", isolatedRuns: 1, fullSuiteRuns: 1, knownBroken: [TARGET] }).verify(TARGET, before, after);
 
-    expect(verdict.ok).toBe(false);
-    expect(verdict.detail).toContain(TARGET);
+    expect(verdict).toMatchObject({ ok: false, reason: "full_suite_run_failed", knownBrokenExcluded: [], targetResults: ["failed"] });
+    expect(verdict.detail).toContain("the target failed");
   });
 
   it.each([
@@ -132,13 +132,16 @@ describe("Verifier full-suite stage with a known_broken baseline", () => {
   });
 
   it("never ignores the test being fixed, nor a failure that is not on the list", async () => {
-    for (const failure of [TARGET, "Env::needs s3"]) {
+    for (const [failure, reason, text] of [
+      [TARGET, "full_suite_run_failed", "the target failed"],
+      ["Env::needs s3", "new_failure_outside_history", "1 test(s) with no failure history in this run failed: Env::needs s3"],
+    ] as const) {
       const runner = new ScriptedRunner([["Other::fine", failure]]);
       const ignoredFlaky = (): string[] => [TARGET, "Other::fine"];
       const verdict = await new Verifier({ runner, cwd: "/x", isolatedRuns: 1, fullSuiteRuns: 1, knownBroken: [], ignoredFlaky }).verify(TARGET, before, after);
 
-      expect(verdict).toMatchObject({ ok: false, reason: "full_suite_run_failed", ignoredFlaky: ["Other::fine"] });
-      expect(verdict.detail).toContain(`1 failure(s) outside known_broken: ${failure}`);
+      expect(verdict).toMatchObject({ ok: false, reason, ignoredFlaky: ["Other::fine"] });
+      expect(verdict.detail).toContain(text);
     }
   });
 
@@ -151,11 +154,66 @@ describe("Verifier full-suite stage with a known_broken baseline", () => {
     expect(verdict).toMatchObject({ ok: true, ignoredFlaky: ["Other::fine"], knownBrokenExcluded: ["Env::needs s3"] });
   });
 
-  it("without a baseline keeps the strict rule: any non-zero full-suite exit fails", async () => {
+  it("without a baseline or a history, every other failure is new", async () => {
     const runner = new ScriptedRunner([knownBroken]);
     const verdict = await new Verifier({ runner, cwd: "/x", isolatedRuns: 1, fullSuiteRuns: 1 }).verify(TARGET, before, after);
 
-    expect(verdict.ok).toBe(false);
-    expect(verdict.detail).toContain("exited 1");
+    expect(verdict).toMatchObject({ ok: false, reason: "new_failure_outside_history" });
+    expect(verdict.detail).toContain("Env::needs kafka, Env::needs s3");
+  });
+
+  it("without a baseline, a failing exit code with no failing test still fails the run", async () => {
+    const runner: TestRunner = {
+      run: (options) => Promise.resolve({ exitCode: 255, timedOut: false, cases: [caseFor(TARGET, "passed")], output: "", stderr: "", durationMs: 0, command: options.filter ? "iso" : "full" }),
+    };
+    const verdict = await new Verifier({ runner, cwd: "/x", isolatedRuns: 1, fullSuiteRuns: 1 }).verify(TARGET, before, after);
+    expect(verdict).toMatchObject({ ok: false, reason: "full_suite_run_failed", targetResults: ["passed"] });
+    expect(verdict.detail).toContain("exited 255 with no failing test");
+  });
+});
+
+describe("Verifier full-suite gate: the target judged alone, other failures by history", () => {
+  const before = "<?php\nit('it is flaky', function () {\n    expect(true)->toBeTrue();\n});\n";
+  const after = before.replace("toBeTrue();", "toBeTrue(); // fixed");
+  const verify = (runner: TestRunner, ignoredFlaky?: () => readonly string[], fullSuiteRuns = 3) =>
+    new Verifier({ runner, cwd: "/x", isolatedRuns: 1, fullSuiteRuns, ...(ignoredFlaky ? { ignoredFlaky } : {}) }).verify(TARGET, before, after);
+
+  it("an unrelated flaky failure is ignored: every run counts as a pass, targetPassed=3/3", async () => {
+    const runner = new ScriptedRunner([["Other::fine"], [], ["Other::fine"]]);
+    const verdict = await verify(runner, () => ["Other::fine"]);
+    expect(verdict).toMatchObject({ ok: true, fullSuitePasses: 3, targetPasses: 3, targetResults: ["passed", "passed", "passed"], ignoredFlaky: ["Other::fine"] });
+  });
+
+  it("the target failing in any run rejects the fix, even when it is in the ignore set", async () => {
+    const runner = new ScriptedRunner([["Other::fine"], [TARGET, "Other::fine"]]);
+    const verdict = await verify(runner, () => [TARGET, "Other::fine"]);
+    expect(verdict).toMatchObject({ ok: false, reason: "full_suite_run_failed", fullSuiteRuns: 2, fullSuitePasses: 1, targetPasses: 1, targetResults: ["passed", "failed"] });
+    expect(verdict.detail).toMatch(/^full-suite random-order run 2\/3 seed=\d+: the target failed/);
+  });
+
+  it("a full-suite run that does not run the target rejects the fix", async () => {
+    const runner = new ScriptedRunner([[]], ["Other::fine"]);
+    const verdict = await verify(runner);
+    expect(verdict).toMatchObject({ ok: false, reason: "full_suite_run_failed", targetResults: ["missing"] });
+    expect(verdict.detail).toContain("the target did not run");
+  });
+
+  it("a test with no failure history failing is a regression, listing every name (10 at most)", async () => {
+    const many = Array.from({ length: 12 }, (_, i) => `New::t${String(i).padStart(2, "0")}`);
+    const runner = new ScriptedRunner([["Other::fine", ...many]], [TARGET, "Other::fine", ...many]);
+    const verdict = await verify(runner, () => ["Other::fine"]);
+    expect(verdict).toMatchObject({ ok: false, reason: "new_failure_outside_history", targetResults: ["passed"], ignoredFlaky: ["Other::fine"] });
+    expect(verdict.detail).toContain(`12 test(s) with no failure history in this run failed: ${many.slice(0, 10).join(", ")} (+2 more)`);
+  });
+
+  it("a test the Hunter finds during verification is ignored from that run on; the set is asked again at every failing run", async () => {
+    const runner = new ScriptedRunner([[], ["Other::fine"], ["Other::fine"]]);
+    let asked = 0;
+    const verdict = await verify(runner, () => {
+      asked += 1;
+      return runner.calls.length >= 3 ? ["Other::fine"] : []; // found by the Hunter after the first full-suite run
+    });
+    expect(verdict).toMatchObject({ ok: true, targetPasses: 3, ignoredFlaky: ["Other::fine"] });
+    expect(asked).toBe(2);
   });
 });

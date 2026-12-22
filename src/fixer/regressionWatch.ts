@@ -2,6 +2,8 @@ import { errorTextIn, firstLines } from "../events/errorText.js";
 import type { TaskRecord } from "../queue/types.js";
 import type { InfrastructureFailureKind } from "../testrunner/infrastructureFailure.js";
 import { loadCachedBaseline } from "../verifier/baseline.js";
+import { ignoredFlakyField, targetField } from "../verifier/ignoredFlaky.js";
+import { fullSuiteIgnoreSet } from "../verifier/ignoreSet.js";
 import { Verifier, type VerifierResult } from "../verifier/Verifier.js";
 import { branchExists, fixBranchName, forceCheckoutDetached, resetWorktree } from "../workspace/gitOps.js";
 import { attemptOneFix, checkIntegrity, type FixerContext, type FixOutcome } from "./runFixer.js";
@@ -73,14 +75,14 @@ function verifyFix(ctx: FixerContext, task: TaskRecord): Promise<VerifierResult>
   // This branch holds only its own fix: any other test already known to be flaky or broken can fail
   // here without saying anything about it.
   const baseline = ctx.baseline ? loadCachedBaseline(ctx.baseline.cachePath, ctx.baseCommit) : null;
-  const knownBad = ctx.queue.listAll().filter((other) => other.state !== "candidate").map((other) => other.testId);
   return new Verifier({
     runner: ctx.runner,
     cwd: ctx.appPath,
     isolatedRuns: ctx.regressionWatch?.isolatedRuns ?? REGRESSION_ISOLATED_RUNS,
     fullSuiteRuns: ctx.regressionWatch?.fullSuiteRuns ?? REGRESSION_FULL_SUITE_RUNS,
     fullSuiteSeedBase: Date.now(), // orders the earlier checks have not tried
-    knownBroken: [...(baseline?.knownBroken ?? []), ...knownBad],
+    knownBroken: baseline?.knownBroken ?? [],
+    ignoredFlaky: () => fullSuiteIgnoreSet(ctx.queue, ctx.failureHistory),
     ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
     ...(ctx.childEnv ? { env: ctx.childEnv } : {}),
   }).verifyRuns(task.testId);
@@ -96,12 +98,12 @@ function conclude(ctx: FixerContext, task: TaskRecord, verdict: VerifierResult):
     return { outcome: "infrastructure_failure", testId, detail, ...(verdict.infrastructureKind ? { infrastructureKind: verdict.infrastructureKind } : {}) };
   }
 
-  const counts = `isolated=${verdict.isolatedPasses}/${verdict.isolatedRuns} fullSuite=${verdict.fullSuitePasses}/${verdict.fullSuiteRuns}`;
+  const counts = `isolated=${verdict.isolatedPasses}/${verdict.isolatedRuns} fullSuite=${verdict.fullSuitePasses}/${verdict.fullSuiteRuns} ${targetField(verdict)}`;
   ctx.events.write({
     agent: "fixer",
     task: testId,
     type: "regression_check_finished",
-    detail: `holds=${verdict.ok} ${counts} excluded=[${(verdict.knownBrokenExcluded ?? []).join(", ")}]`,
+    detail: `holds=${verdict.ok} ${counts} ${ignoredFlakyField(verdict.ignoredFlaky ?? [])} excluded=[${(verdict.knownBrokenExcluded ?? []).join(", ")}]`,
   });
   if (verdict.ok) {
     ctx.queue.recordFixedCheck(task.id);

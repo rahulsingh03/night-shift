@@ -80,6 +80,11 @@ describe("morning report", () => {
     expect(report.ignoredFlaky).toEqual(["FooTest::b", awkward]);
     expect(renderMorningReport(report)).toContain(`ignoredFlaky: 2\n- FooTest::b\n- ${awkward}\n`);
     expect(parseIgnoredFlaky(`${ignoredFlakyField(["FooTest::b", awkward]).slice(0, -5)}… [truncated 9 chars]`)).toEqual(["FooTest::b"]);
+    // a count, then at most 5 names; the older form without a count still reads
+    const seven = ["a", "b", "c", "d", "e", "f", "g"];
+    expect(ignoredFlakyField(seven)).toBe('ignoredFlaky=7 ["a","b","c","d","e"]');
+    expect(parseIgnoredFlaky(`ok=true ${ignoredFlakyField(seven)} knownBroken=0`)).toEqual(["a", "b", "c", "d", "e"]);
+    expect(parseIgnoredFlaky('ok=true ignoredFlaky=["x","y"] knownBroken=0')).toEqual(["x", "y"]);
   });
 
   it("counts soak rounds, regression checks and regressions; a regressed fix is no longer counted as fixed", () => {

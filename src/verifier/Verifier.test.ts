@@ -48,7 +48,7 @@ if (hasFilter) {
   exitCode = fail ? 1 : 0;
 } else {
   const failFullSuite = failFullAt > 0 && counts.full >= failFullAt;
-  writeFileSync(junitPath, "<testsuite><testcase name=\\"x\\" class=\\"C\\"/></testsuite>", "utf8");
+  writeFileSync(junitPath, "<testsuite><testcase name=\\"it is flaky\\" class=\\"FooTest\\"/><testcase name=\\"x\\" class=\\"C\\"/></testsuite>", "utf8");
   exitCode = failFullSuite ? 1 : 0;
 }
 process.exit(exitCode);

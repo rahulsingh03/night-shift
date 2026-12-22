@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname } from "node:path";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
@@ -33,6 +33,24 @@ interface TallyTableRow {
  * the only writer of the task database, as the brief requires, while a Hunter restart (crash or
  * --resume) still picks up exactly where its round counts left off instead of starting over.
  */
+/**
+ * Tests with at least one recorded failure, read by another process (the Fixer) without writing:
+ * no table is created and no pragma changed. Empty when the Hunter has not written anything yet.
+ */
+export function readTestsWithFailures(dbPath: string): string[] {
+  if (!existsSync(dbPath)) return [];
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec("PRAGMA busy_timeout = 5000;");
+    const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'test_tallies'").get();
+    if (!table) return [];
+    const rows = db.prepare("SELECT test_id FROM test_tallies WHERE failed > 0 ORDER BY test_id").all() as unknown as { test_id: string }[];
+    return rows.map((row) => row.test_id);
+  } finally {
+    db.close();
+  }
+}
+
 export class HunterTallyStore {
   private readonly db: DatabaseSyncType;
   private readonly clock: () => Date;

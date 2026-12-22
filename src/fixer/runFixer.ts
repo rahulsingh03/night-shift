@@ -7,7 +7,8 @@ import type { QueueStore } from "../queue/QueueStore.js";
 import type { TaskRecord } from "../queue/types.js";
 import type { InfrastructureFailureKind } from "../testrunner/infrastructureFailure.js";
 import { Verifier } from "../verifier/Verifier.js";
-import { ignoredFlakyField } from "../verifier/ignoredFlaky.js";
+import { ignoredFlakyField, targetField } from "../verifier/ignoredFlaky.js";
+import { fullSuiteIgnoreSet } from "../verifier/ignoreSet.js";
 import { infrastructureEvidence, isEnvironmentFailure } from "../testrunner/infrastructureFailure.js";
 import { ensureSuiteBaseline, loadCachedBaseline } from "../verifier/baseline.js";
 import {
@@ -46,6 +47,8 @@ export interface FixerContext {
   /** The adapter's own cheat-detection syntax for the Verifier's diff guard; defaults to Pest's. */
   readonly cheatPatterns?: CheatPatterns;
   readonly verifierOptions?: { readonly isolatedRuns?: number; readonly fullSuiteRuns?: number };
+  /** Tests with a recorded failure in this run's Hunter tallies (read again at every verification run). */
+  readonly failureHistory?: () => readonly string[];
   /** The Fixer role's complete test-runner child env (workspace/roleEnv.ts); contains secrets, never logged. */
   readonly childEnv?: Readonly<Record<string, string>>;
   /**
@@ -272,7 +275,7 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
     ...(ctx.verifierOptions?.fullSuiteRuns !== undefined ? { fullSuiteRuns: ctx.verifierOptions.fullSuiteRuns } : {}),
     ...(ctx.childEnv ? { env: ctx.childEnv } : {}),
     ...(baseline.knownBroken ? { knownBroken: baseline.knownBroken } : {}),
-    ignoredFlaky: () => ctx.queue.listKnownFlaky(),
+    ignoredFlaky: () => fullSuiteIgnoreSet(ctx.queue, ctx.failureHistory),
     // The test orders that exposed an order-dependent test must be among those its fix is checked on.
     ...(task.category === "order_dependent" ? { fullSuiteSeedBase: ORDER_CHECK_SEEDS[0] } : {}),
   });
@@ -281,7 +284,7 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
   const baselineReport = baseline.knownBroken
     ? ` knownBroken=${baseline.knownBroken.length} excluded=[${(verdict.knownBrokenExcluded ?? []).join(", ")}]`
     : " knownBroken=none(strict)";
-  const counts = `reason=${verdict.reason ?? "none"} isolated=${verdict.isolatedPasses}/${verdict.isolatedRuns} fullSuite=${verdict.fullSuitePasses}/${verdict.fullSuiteRuns}`;
+  const counts = `reason=${verdict.reason ?? "none"} isolated=${verdict.isolatedPasses}/${verdict.isolatedRuns} fullSuite=${verdict.fullSuitePasses}/${verdict.fullSuiteRuns} ${targetField(verdict)}`;
   const failureReport = verdict.ok ? "" : ` detail=${firstLines(verdict.detail ?? "none")}`;
   const verified = ctx.events.write({
     agent: "fixer",

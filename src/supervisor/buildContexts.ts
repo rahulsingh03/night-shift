@@ -7,7 +7,7 @@ import { InfrastructureGate, type ProbeResult } from "../fixer/infrastructureGat
 import type { FixerContext } from "../fixer/runFixer.js";
 import { FakeHunterAgent, RealHunterAgent } from "../hunter/HunterAgent.js";
 import type { HunterContext } from "../hunter/runHunter.js";
-import { HunterTallyStore } from "../hunter/HunterTallyStore.js";
+import { HunterTallyStore, readTestsWithFailures } from "../hunter/HunterTallyStore.js";
 import { SoakMonitor } from "../hunter/soak.js";
 import { QueueStore } from "../queue/QueueStore.js";
 import { selectAdapter } from "../adapters/selectAdapter.js";
@@ -189,6 +189,7 @@ export function buildFixerResources(config: NightShiftConfig, runId: string, bas
     cheatPatterns: runner.cheatPatterns(),
     childEnv,
     baseline: { cachePath: paths.fixerBaselinePath },
+    failureHistory: () => readTestsWithFailures(paths.hunterTallyDbPath),
     // Laravel targets only, like the startup canary: nothing else here can say whether a database is up.
     ...(runner.name === "pest" && existsSync(join(paths.fixerAppPath, "artisan"))
       ? { infrastructure: new InfrastructureGate(() => probeFixerServices(config, paths.fixerAppPath, runner, childEnv)) }
