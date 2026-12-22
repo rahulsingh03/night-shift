@@ -18,6 +18,8 @@
 
 declare(strict_types=1);
 
+require_once __DIR__ . '/lib/nightshift-bootstrap.php';
+
 $appPath = $argv[1] ?? getcwd();
 $expectedDatabase = $argv[2] ?? '';
 $expectedRedisDb = $argv[3] ?? '';
@@ -25,55 +27,14 @@ $result = ['ok' => false];
 $password = '';
 
 try {
-    if (preg_match('/^[A-Za-z0-9_]+$/', $expectedDatabase) !== 1) {
-        throw new RuntimeException('invalid expected database name');
-    }
-
-    $configPath = $appPath . '/phpunit.nightshift.xml';
-    if (!is_file($configPath)) {
-        throw new RuntimeException("missing {$configPath}");
-    }
-    $xml = simplexml_load_file($configPath);
-    if ($xml === false) {
-        throw new RuntimeException("unreadable {$configPath}");
-    }
-    if (isset($xml->php)) {
-        foreach ($xml->php->server as $server) {
-            $_SERVER[(string) $server['name']] = (string) $server['value'];
-        }
-        foreach ($xml->php->env as $env) {
-            $name = (string) $env['name'];
-            if (getenv($name) === false || (string) $env['force'] === 'true') {
-                putenv($name . '=' . (string) $env['value']);
-                $_ENV[$name] = (string) $env['value'];
-            }
-        }
-    }
-
-    require $appPath . '/vendor/autoload.php';
-    $app = require $appPath . '/bootstrap/app.php';
-    $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
-
-    $config = $app['config'];
-    $default = (string) $config->get('database.default');
-    $connection = (array) $config->get("database.connections.{$default}", []);
+    $app = nightshift_boot_app($appPath);
+    $targets = nightshift_assert_role_targets($app, $expectedDatabase, $expectedRedisDb);
+    $connection = $targets['settings'];
+    $default = $targets['connection'];
     $password = (string) ($connection['password'] ?? '');
-    $resolvedDatabase = (string) ($connection['database'] ?? '');
-
     $result['connection'] = $default;
-    $result['resolved_database'] = $resolvedDatabase;
-    $result['redis_db'] = (string) $config->get('database.redis.default.database');
-
-    $driver = (string) ($connection['driver'] ?? '');
-    if (!in_array($driver, ['mysql', 'mariadb'], true)) {
-        throw new RuntimeException("default connection '{$default}' uses driver '{$driver}', not mysql/mariadb");
-    }
-    if ($resolvedDatabase !== $expectedDatabase) {
-        throw new RuntimeException("app resolves database '{$resolvedDatabase}', expected '{$expectedDatabase}'");
-    }
-    if ($expectedRedisDb !== '' && $result['redis_db'] !== $expectedRedisDb) {
-        throw new RuntimeException("app resolves Redis DB '{$result['redis_db']}', expected '{$expectedRedisDb}'");
-    }
+    $result['resolved_database'] = $targets['resolved_database'];
+    $result['redis_db'] = $targets['redis_db'];
 
     $dsn = sprintf('mysql:host=%s;port=%s', (string) $connection['host'], (string) $connection['port']);
     $pdo = new PDO($dsn, (string) ($connection['username'] ?? ''), $password, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
@@ -95,11 +56,7 @@ try {
 
     $result['ok'] = true;
 } catch (Throwable $error) {
-    $message = $error->getMessage();
-    if ($password !== '') {
-        $message = str_replace($password, '[redacted]', $message);
-    }
-    $result['error'] = get_class($error) . ': ' . $message;
+    $result['error'] = nightshift_scrubbed_error($error, $password);
 }
 
 echo 'NIGHTSHIFT_CANARY:' . json_encode($result) . PHP_EOL;

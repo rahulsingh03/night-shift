@@ -6,8 +6,13 @@ import { loadConfig } from "../config/env.js";
 import { QueueStore } from "../queue/QueueStore.js";
 import type { TaskState } from "../queue/types.js";
 
-const TERMINAL_STATES: readonly TaskState[] = ["fixed", "needs_human", "broken"];
-const TERMINAL_EVENT_TYPE: Record<string, string> = { fixed: "fixed", needs_human: "needs_human", broken: "marked_broken" };
+const TERMINAL_STATES: readonly TaskState[] = ["fixed", "needs_human", "broken", "unstable_environment"];
+const TERMINAL_EVENT_TYPE: Record<string, string> = {
+  fixed: "fixed",
+  needs_human: "needs_human",
+  broken: "marked_broken",
+  unstable_environment: "marked_unstable_environment",
+};
 
 export interface EventRecord {
   readonly timestamp: string;

@@ -170,6 +170,14 @@ export class QueueStore {
     });
   }
 
+  /**
+   * candidate -> unstable_environment: suspected flaky from accumulated rounds, but after a reset of
+   * the role's state it no longer both passed and failed. Report only, never fixed.
+   */
+  markUnstableEnvironment(testId: string, notes: string): TaskRecord {
+    return this.transitionByTestId(testId, "candidate", "unstable_environment", { notes });
+  }
+
   /** candidate -> broken. Report only: Night Shift never attempts to fix an always-failing test. */
   markBroken(testId: string, notes: string): TaskRecord {
     return this.transitionByTestId(testId, "candidate", "broken", { notes });

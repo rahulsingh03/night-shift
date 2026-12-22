@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -260,6 +260,61 @@ describe("attemptOneFix", () => {
       expect(result.detail).toContain("Could not read XML");
       expect(result.detail).not.toContain(fakeCredential);
       expect(result.detail).toContain("[redacted]");
+    });
+  });
+
+  describe("baseline-aware full-suite verification (regression: run-20261222-083029)", () => {
+    /** --filter runs: the target passes. Full-suite runs: the target passes, Env::needs kafka always fails. */
+    function writeEnvBrokenPestBinary(): string {
+      const path = join(root, "env-broken-pest.mjs");
+      writeFileSync(
+        path,
+        [
+          "#!/usr/bin/env node",
+          'import { writeFileSync } from "node:fs";',
+          "const args = process.argv.slice(2);",
+          'const filtered = args.some((a) => a.startsWith("--filter"));',
+          "const target = '<testcase name=\"it is flaky\" class=\"FooTest\"/>';",
+          "const broken = '<testcase name=\"needs kafka\" class=\"Env\"><failure>no broker</failure></testcase>';",
+          'writeFileSync(args[args.indexOf("--log-junit") + 1], `<testsuite>${target}${filtered ? "" : broken}</testsuite>`, "utf8");',
+          "process.exit(filtered ? 0 : 1);",
+          "",
+        ].join("\n"),
+        "utf8"
+      );
+      chmodSync(path, 0o755);
+      return path;
+    }
+
+    function fixingAgent(): ScriptedEditAgent {
+      const agent = new ScriptedEditAgent(TEST_SOURCE_BEFORE.replace("expect(true)->toBeTrue();", "expect(true)->toBeTrue(); // fixed"));
+      agent.filePath = join(worktreePath, "tests", "FooTest.php");
+      return agent;
+    }
+
+    it("computes known_broken before editing, caches it, and passes a fix whose only full-suite failures are known_broken", async () => {
+      const cachePath = join(root, "runs", "r1", "fixer-baseline.json");
+      const ctx = baseContext(fixingAgent(), 0, {
+        runner: new PestRunner({ pestBinary: writeEnvBrokenPestBinary() }),
+        baseline: { cachePath },
+      });
+
+      const result = await attemptOneFix(ctx);
+
+      expect(result.outcome).toBe("fixed");
+      expect(JSON.parse(readFileSync(cachePath, "utf8"))).toMatchObject({ baseCommit, knownBroken: ["Env::needs kafka"] });
+      const events = readFileSync(join(root, "runs", "r1", "events.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as { type: string; detail: string });
+      const computedIdx = events.findIndex((e) => e.type === "baseline_computed");
+      expect(computedIdx).toBeGreaterThanOrEqual(0);
+      expect(computedIdx).toBeLessThan(events.findIndex((e) => e.type === "branch_created")); // before any edit
+      expect(events.find((e) => e.type === "verified")?.detail).toContain("knownBroken=1 excluded=[Env::needs kafka]");
+    });
+
+    it("without a baseline the same environment-broken suite fails the fix (the old behaviour)", async () => {
+      const ctx = baseContext(fixingAgent(), 0, { runner: new PestRunner({ pestBinary: writeEnvBrokenPestBinary() }) });
+      const result = await attemptOneFix(ctx);
+      expect(result.outcome).toBe("retrying");
+      expect(result.detail).toContain("full_suite_run_failed");
     });
   });
 

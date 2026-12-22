@@ -4,6 +4,7 @@
  *   candidate -> confirmed_flaky -> fixing -> fixed
  *                                          -> needs_human
  *   candidate -> broken                 (report only, never fixed)
+ *   candidate -> unstable_environment   (suspected flaky, but not reproducible after a state reset)
  *   candidate -> (ignored, not stored as a terminal state; just never promoted)
  */
 export type TaskState =
@@ -12,7 +13,8 @@ export type TaskState =
   | "fixing"
   | "fixed"
   | "needs_human"
-  | "broken";
+  | "broken"
+  | "unstable_environment";
 
 export const TASK_STATES: readonly TaskState[] = [
   "candidate",
@@ -21,6 +23,7 @@ export const TASK_STATES: readonly TaskState[] = [
   "fixed",
   "needs_human",
   "broken",
+  "unstable_environment",
 ];
 
 export type FlakeCategory = "time" | "order" | "race" | "randomness" | "external_service" | "unknown";

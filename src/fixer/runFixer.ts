@@ -6,7 +6,9 @@ import type { QueueStore } from "../queue/QueueStore.js";
 import type { TaskRecord } from "../queue/types.js";
 import type { InfrastructureFailureKind } from "../testrunner/infrastructureFailure.js";
 import { Verifier } from "../verifier/Verifier.js";
-import { abandonFixAttempt, commitAll, createFixBranch } from "../workspace/gitOps.js";
+import { infrastructureEvidence } from "../testrunner/infrastructureFailure.js";
+import { ensureSuiteBaseline, loadCachedBaseline } from "../verifier/baseline.js";
+import { abandonFixAttempt, commitAll, createFixBranch, isCleanAtCommit } from "../workspace/gitOps.js";
 import { classToFilePath, DEFAULT_PSR4_MAPPINGS, type Psr4Mapping } from "./classFilePath.js";
 import type { FixerAgent } from "./FixerAgent.js";
 
@@ -39,6 +41,70 @@ export interface FixerContext {
    * every verification.
    */
   readonly ensureWorkspaceIntegrity?: () => readonly string[];
+  /**
+   * Baseline-aware full-suite verification: before the first edit, the full suite runs `runs` times
+   * (default 3) on the pinned commit and tests failing in all of them become known_broken, cached at
+   * `cachePath` for the rest of the run. Omit to keep the strict rule (every full-suite run exits 0).
+   */
+  readonly baseline?: { readonly cachePath: string; readonly runs?: number; readonly seedBase?: number };
+}
+
+type BaselineResolution =
+  | { readonly kind: "ok"; readonly knownBroken: readonly string[] | undefined }
+  | { readonly kind: "infra"; readonly detail: string; readonly infraKind: InfrastructureFailureKind };
+
+/**
+ * The run's known_broken list: the cache when present, else computed now -- but only while the
+ * worktree is clean at the pinned commit, i.e. before the Fixer has edited anything. Otherwise
+ * (e.g. a resumed run sitting on a fix branch) the attempt falls back to the strict rule.
+ */
+async function resolveBaseline(ctx: FixerContext, task: TaskRecord): Promise<BaselineResolution> {
+  if (!ctx.baseline) return { kind: "ok", knownBroken: undefined };
+  const cached = loadCachedBaseline(ctx.baseline.cachePath, ctx.baseCommit);
+  if (cached) return { kind: "ok", knownBroken: cached.knownBroken };
+  if (!isCleanAtCommit(ctx.worktreePath, ctx.baseCommit)) {
+    ctx.events.write({
+      agent: "fixer",
+      task: task.testId,
+      type: "baseline_skipped",
+      detail: `worktree is not clean at pinned commit ${ctx.baseCommit}; strict full-suite rule for this attempt`,
+    });
+    return { kind: "ok", knownBroken: undefined };
+  }
+  const outcome = await ensureSuiteBaseline({
+    runner: ctx.runner,
+    cwd: ctx.appPath,
+    baseCommit: ctx.baseCommit,
+    cachePath: ctx.baseline.cachePath,
+    ...(ctx.baseline.runs !== undefined ? { runs: ctx.baseline.runs } : {}),
+    ...(ctx.baseline.seedBase !== undefined ? { seedBase: ctx.baseline.seedBase } : {}),
+    ...(ctx.childEnv ? { env: ctx.childEnv } : {}),
+    ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
+  });
+  if (!outcome.ok) {
+    const detail = `${outcome.kind} failure during baseline: command=${outcome.result.command} exit=${outcome.result.exitCode} cases=${outcome.result.cases.length} ${infrastructureEvidence(outcome.result, ctx.childEnv)}`;
+    return { kind: "infra", detail, infraKind: outcome.kind };
+  }
+  const { baseline } = outcome;
+  ctx.events.write({
+    agent: "fixer",
+    task: null,
+    type: "baseline_computed",
+    detail: `commit=${baseline.baseCommit} seeds=${baseline.seeds.join(",")} knownBroken=${baseline.knownBroken.length}: ${baseline.knownBroken.join(", ")}`,
+  });
+  return { kind: "ok", knownBroken: baseline.knownBroken };
+}
+
+/** An attempt that never got to test the fix: back to the queue, attempt refunded, logged once. */
+function refundInfrastructureFailure(
+  ctx: FixerContext,
+  task: TaskRecord,
+  detail: string,
+  kind: InfrastructureFailureKind | undefined
+): FixAttemptResult {
+  ctx.queue.returnToQueueRefundingAttempt(task.id, ctx.workerId, `infrastructure failure: ${detail}`);
+  ctx.events.write({ agent: "fixer", task: task.testId, type: "infrastructure_failure", detail });
+  return { outcome: "infrastructure_failure", testId: task.testId, detail, ...(kind ? { infrastructureKind: kind } : {}) };
 }
 
 function checkIntegrity(ctx: FixerContext, task: string, when: string): void {
@@ -95,6 +161,10 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
     return finishAttempt(ctx, task, "no_source_file", `no PSR-4 mapping for ${classname}`);
   }
 
+  // Before any edit: the full suite's own known_broken tests on the pinned commit.
+  const baseline = await resolveBaseline(ctx, task);
+  if (baseline.kind === "infra") return refundInfrastructureFailure(ctx, task, baseline.detail, baseline.infraKind);
+
   const branch = createFixBranch(ctx.worktreePath, task.testId);
   ctx.events.write({ agent: "fixer", task: task.testId, type: "branch_created", detail: branch });
 
@@ -124,14 +194,19 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
     ...(ctx.verifierOptions?.isolatedRuns !== undefined ? { isolatedRuns: ctx.verifierOptions.isolatedRuns } : {}),
     ...(ctx.verifierOptions?.fullSuiteRuns !== undefined ? { fullSuiteRuns: ctx.verifierOptions.fullSuiteRuns } : {}),
     ...(ctx.childEnv ? { env: ctx.childEnv } : {}),
+    ...(baseline.knownBroken ? { knownBroken: baseline.knownBroken } : {}),
   });
   const verdict = await verifier.verify(task.testId, beforeSource, afterSource);
 
+  const baselineReport = baseline.knownBroken
+    ? ` knownBroken=${baseline.knownBroken.length} excluded=[${(verdict.knownBrokenExcluded ?? []).join(", ")}]`
+    : " knownBroken=none(strict)";
+  const failureReport = verdict.ok ? "" : ` detail=${verdict.detail ?? "none"}`;
   ctx.events.write({
     agent: "fixer",
     task: task.testId,
     type: "verified",
-    detail: `ok=${verdict.ok} reason=${verdict.reason ?? "none"} isolated=${verdict.isolatedPasses}/${verdict.isolatedRuns} fullSuite=${verdict.fullSuitePasses}/${verdict.fullSuiteRuns}`,
+    detail: `ok=${verdict.ok} reason=${verdict.reason ?? "none"} isolated=${verdict.isolatedPasses}/${verdict.isolatedRuns} fullSuite=${verdict.fullSuitePasses}/${verdict.fullSuiteRuns}${baselineReport}${failureReport}`,
   });
 
   if (verdict.ok) {
@@ -144,15 +219,7 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
     // Not evidence about the fix: the tests never really ran. Back to the queue with the attempt
     // refunded (never needs_human from this path); the worker counts consecutive infrastructure
     // failures and halts the role after 5 in a row (3 for database connectivity).
-    const infraDetail = verdict.detail ?? "infrastructure failure";
-    ctx.queue.returnToQueueRefundingAttempt(task.id, ctx.workerId, `infrastructure failure during verification: ${infraDetail}`);
-    ctx.events.write({ agent: "fixer", task: task.testId, type: "infrastructure_failure", detail: infraDetail });
-    return {
-      outcome: "infrastructure_failure",
-      testId: task.testId,
-      detail: infraDetail,
-      ...(verdict.infrastructureKind ? { infrastructureKind: verdict.infrastructureKind } : {}),
-    };
+    return refundInfrastructureFailure(ctx, task, verdict.detail ?? "infrastructure failure", verdict.infrastructureKind);
   }
   const detail = verdict.reason ? `${verdict.reason}: ${verdict.detail ?? "no further detail"}` : verdict.detail;
   return finishAttempt(ctx, task, "verification_failed", detail);

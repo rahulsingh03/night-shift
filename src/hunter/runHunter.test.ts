@@ -42,13 +42,14 @@ describe("applyObservations", () => {
     expect(tallies.roundsSeen("C::it works")).toBe(1);
   });
 
-  it("confirms a test flaky once it has 10+ rounds with both a pass and a fail", () => {
+  it("only suspects a test flaky at 10+ rounds with a pass and a fail: it stays a candidate, tally kept, until post-reset confirmation", () => {
     for (let i = 0; i < 9; i += 1) {
       applyObservations([caseOf("t", "C", i % 2 === 0 ? "passed" : "failed", "boom")], queue, tallies, 10);
     }
     const outcomes = applyObservations([caseOf("t", "C", "failed", "boom")], queue, tallies, 10);
-    expect(outcomes).toEqual([{ testId: "C::t", classification: "flaky" }]);
-    expect(queue.getByTestId("C::t")?.state).toBe("confirmed_flaky");
+    expect(outcomes).toEqual([{ testId: "C::t", classification: "suspected_flaky" }]);
+    expect(queue.getByTestId("C::t")?.state).toBe("candidate");
+    expect(tallies.roundsSeen("C::t")).toBe(10);
   });
 
   it("marks an always-failing test broken (report only) and stops tracking it", () => {

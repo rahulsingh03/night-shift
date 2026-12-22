@@ -73,6 +73,14 @@ export function resetWorktree(worktreePath: string): void {
   runGit(["clean", "-fd", ...exclusions], worktreePath);
 }
 
+/**
+ * True when the worktree's HEAD is exactly `commit` and no tracked file is modified. Untracked
+ * files are ignored on purpose: the generated phpunit.nightshift.xml / .env.testing are untracked.
+ */
+export function isCleanAtCommit(worktreePath: string, commit: string): boolean {
+  return runGit(["rev-parse", "HEAD"], worktreePath) === commit && runGit(["status", "--porcelain", "--untracked-files=no"], worktreePath) === "";
+}
+
 /** Checks out a commit directly (detached HEAD), leaving whatever branch was checked out before. */
 export function checkoutDetached(worktreePath: string, commit: string): void {
   runGit(["checkout", "--detach", commit], worktreePath);

@@ -1,11 +1,14 @@
 import { WorkerHaltedError } from "../supervisor/workerHalt.js";
 import type { HunterContext } from "./runHunter.js";
 import {
+  confirmSuspectedFlaky,
   filterForTestId,
+  hypothesizeForConfirmed,
   InfrastructureFailureError,
   runFullSuiteRound,
   runIsolatedRerun,
   selectIsolatedRerunCandidates,
+  selectSuspectedFlaky,
 } from "./runHunter.js";
 
 export interface HuntCycleOptions {
@@ -14,9 +17,12 @@ export interface HuntCycleOptions {
   readonly cycleNumber: number;
   /** How many isolated reruns to fit into one cycle; bounds the cycle's own duration. */
   readonly isolatedRerunsPerCycle?: number;
+  /** How many suspected-flaky tests to confirm (state reset + isolated reruns) per cycle. */
+  readonly confirmationsPerCycle?: number;
 }
 
 const DEFAULT_ISOLATED_RERUNS_PER_CYCLE = 3;
+const DEFAULT_CONFIRMATIONS_PER_CYCLE = 2;
 
 /**
  * One Hunter cycle: a full-suite round with a fresh seed, then up to N isolated reruns of the
@@ -35,6 +41,14 @@ export async function runHuntCycle(ctx: HunterContext, options: HuntCycleOptions
   for (const testId of candidates) {
     await runIsolatedRerun(ctx, testId, filterForTestId(testId));
   }
+
+  // Suspected flaky -> confirmed only if it still both passes and fails after a state reset.
+  const suspects = selectSuspectedFlaky(ctx.tallies, ctx.queue, options.confirmationsPerCycle ?? DEFAULT_CONFIRMATIONS_PER_CYCLE, ctx.minRounds);
+  const confirmed: string[] = [];
+  for (const testId of suspects) {
+    if ((await confirmSuspectedFlaky(ctx, testId)) === "flaky") confirmed.push(testId);
+  }
+  await hypothesizeForConfirmed(confirmed, ctx.queue, ctx.tallies, ctx.agent, ctx.events);
 
   ctx.events.write({ agent: "hunter", task: null, type: "cycle_finished", detail: `cycle=${options.cycleNumber} isolatedReruns=${candidates.length}` });
 }

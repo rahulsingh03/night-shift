@@ -6,6 +6,7 @@ import {
 } from "../testrunner/infrastructureFailure.js";
 import { testId as buildTestId } from "../testrunner/junit.js";
 import type { TestRunResult } from "../testrunner/types.js";
+import { failingTestIds } from "./baseline.js";
 import type { DiffGuardRejection } from "./diffGuard.js";
 import { checkDiffGuard } from "./diffGuard.js";
 
@@ -27,6 +28,11 @@ export interface VerifierResult {
   readonly fullSuitePasses: number;
   /** Set only when reason is "infrastructure_failure". */
   readonly infrastructureKind?: InfrastructureFailureKind;
+  /**
+   * Known-broken tests (from the baseline) that failed during the full-suite stage and were excluded
+   * from the verdict, for the report. Empty when no baseline was given or none of them failed.
+   */
+  readonly knownBrokenExcluded?: readonly string[];
 }
 
 export interface VerifierOptions {
@@ -43,7 +49,16 @@ export interface VerifierOptions {
   readonly cheatPatterns?: CheatPatterns;
   /** The Fixer role's complete test-runner child env (workspace/roleEnv.ts); contains secrets, never logged. */
   readonly env?: Readonly<Record<string, string>>;
+  /**
+   * Tests that failed in every baseline run on the pinned commit (verifier/baseline.ts). When given,
+   * a full-suite run passes if it has no failing case outside this set (exit code is ignored); the
+   * test being fixed is never excluded, even if it is listed. When omitted, the strict rule applies:
+   * every full-suite run must exit 0.
+   */
+  readonly knownBroken?: readonly string[];
 }
+
+const MAX_LISTED_FAILURES = 10;
 
 function infrastructureResult(
   result: TestRunResult,
@@ -139,6 +154,8 @@ export class Verifier {
 
     const fullSuiteTarget = this.options.fullSuiteRuns ?? DEFAULT_FULL_SUITE_RUNS;
     const seedBase = this.options.fullSuiteSeedBase ?? DEFAULT_FULL_SUITE_SEED_BASE;
+    const knownBroken = this.options.knownBroken ? new Set(this.options.knownBroken.filter((id) => id !== testIdValue)) : null;
+    const knownBrokenExcluded = new Set<string>();
     let fullSuitePasses = 0;
     for (let i = 0; i < fullSuiteTarget; i += 1) {
       const result = await this.options.runner.run({
@@ -156,21 +173,36 @@ export class Verifier {
           fullSuitePasses,
         }, this.options.env);
       }
-      if (result.exitCode === 0) {
+      const failing = [...failingTestIds(result.cases)];
+      for (const id of failing) if (knownBroken?.has(id)) knownBrokenExcluded.add(id);
+      const unexpected = knownBroken ? failing.filter((id) => !knownBroken.has(id)) : [];
+      const passed = knownBroken ? unexpected.length === 0 : result.exitCode === 0;
+      if (passed) {
         fullSuitePasses += 1;
       } else {
+        const why = knownBroken
+          ? `${unexpected.length} failure(s) outside known_broken: ${unexpected.slice(0, MAX_LISTED_FAILURES).join(", ")}`
+          : `exited ${result.exitCode}`;
         return {
           ok: false,
           reason: "full_suite_run_failed",
-          detail: `full-suite random-order run ${i + 1}/${fullSuiteTarget} exited ${result.exitCode}.`,
+          detail: `full-suite random-order run ${i + 1}/${fullSuiteTarget} ${why}.`,
           isolatedRuns: isolatedTarget,
           isolatedPasses,
           fullSuiteRuns: i + 1,
           fullSuitePasses,
+          knownBrokenExcluded: [...knownBrokenExcluded].sort(),
         };
       }
     }
 
-    return { ok: true, isolatedRuns: isolatedTarget, isolatedPasses, fullSuiteRuns: fullSuiteTarget, fullSuitePasses };
+    return {
+      ok: true,
+      isolatedRuns: isolatedTarget,
+      isolatedPasses,
+      fullSuiteRuns: fullSuiteTarget,
+      fullSuitePasses,
+      knownBrokenExcluded: [...knownBrokenExcluded].sort(),
+    };
   }
 }

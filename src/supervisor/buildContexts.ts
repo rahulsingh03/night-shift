@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import type { NightShiftConfig } from "../config/env.js";
 import { EventLog } from "../events/EventLog.js";
 import { FakeFixerAgent, RealFixerAgent } from "../fixer/FixerAgent.js";
@@ -10,6 +12,7 @@ import { selectAdapter } from "../adapters/selectAdapter.js";
 import type { TestFrameworkAdapter } from "../adapters/types.js";
 import { SpendLedger } from "./spendLedger.js";
 import { runPathsFor, type RunPaths } from "./paths.js";
+import { resetRoleState } from "./roleStateReset.js";
 import { ensureWorktreeIntegrity, worktreeEnv } from "../workspace/isolation.js";
 import { roleEnv } from "../workspace/roleEnv.js";
 
@@ -80,6 +83,21 @@ export function buildHunterResources(config: NightShiftConfig, runId: string): H
     events,
     configuredDbName: worktreeEnv("hunter", config).dbDatabase,
     childEnv,
+    // Laravel targets only (same rule as the startup DB canary): migrate:fresh + FLUSHDB on the
+    // Hunter's own database and Redis DB before each suspected-flaky test's confirmation reruns.
+    ...(runner.name === "pest" && existsSync(join(paths.hunterAppPath, "artisan"))
+      ? {
+          resetState: () => {
+            const expected = worktreeEnv("hunter", config);
+            return resetRoleState({
+              appPath: paths.hunterAppPath,
+              childEnv,
+              expectedDatabase: expected.dbDatabase,
+              expectedRedisDb: expected.redisDb,
+            });
+          },
+        }
+      : {}),
   };
 
   return {
@@ -131,6 +149,7 @@ export function buildFixerResources(config: NightShiftConfig, runId: string, bas
     leaseMs: DEFAULT_LEASE_MS,
     cheatPatterns: runner.cheatPatterns(),
     childEnv,
+    baseline: { cachePath: paths.fixerBaselinePath },
     ensureWorkspaceIntegrity: () =>
       ensureWorktreeIntegrity(paths.fixerAppPath, worktreeEnv("fixer", config), {
         targetRepoPath: config.targetRepoPath,

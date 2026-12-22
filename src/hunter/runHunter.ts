@@ -69,10 +69,25 @@ export interface HunterContext {
   readonly configuredDbName?: string;
   /** The role's complete test-runner child env (workspace/roleEnv.ts); contains secrets, never logged. */
   readonly childEnv?: Readonly<Record<string, string>>;
+  /**
+   * Resets this role's state (its own Redis DB flushed, its own database migrate:fresh'ed; see
+   * supervisor/roleStateReset.ts) before a suspected-flaky test's confirmation reruns. Omitted for a
+   * target with no known reset (non-Laravel): confirmation then runs without one and logs that.
+   */
+  readonly resetState?: () => Promise<{ readonly ok: boolean; readonly detail: string }>;
+  /** Isolated reruns after the reset, per suspected test (default {@link DEFAULT_CONFIRMATION_RUNS}). */
+  readonly confirmationRuns?: number;
 }
 
+export const DEFAULT_CONFIRMATION_RUNS = 10;
+
 /** Logs what a round is about to run: role, cwd, command and configured DB name. Never credentials. */
-function logRoundStarted(ctx: HunterContext, options: RunTestsOptions, mode: "full_suite" | "isolated", task: string | null): void {
+function logRoundStarted(
+  ctx: HunterContext,
+  options: RunTestsOptions,
+  mode: "full_suite" | "isolated" | "confirmation",
+  task: string | null
+): void {
   const command = ctx.runner.describeCommand?.(options) ?? "<adapter does not describe its command>";
   ctx.events.write({
     agent: "hunter",
@@ -82,9 +97,14 @@ function logRoundStarted(ctx: HunterContext, options: RunTestsOptions, mode: "fu
   });
 }
 
+/**
+ * "suspected_flaky": the accumulated rounds have both a pass and a fail (classify() says flaky), but
+ * the test is only confirmed after the post-reset reruns (confirmSuspectedFlaky). Its tally is kept
+ * and it stays a candidate until then.
+ */
 export interface AppliedOutcome {
   readonly testId: string;
-  readonly classification: Classification;
+  readonly classification: Exclude<Classification, "flaky" | "pending"> | "suspected_flaky";
 }
 
 /** failed and error both count as a failure for the flaky/broken/ignore rule; skipped is not evidence. */
@@ -126,14 +146,15 @@ export function applyObservations(
     if (classification === "pending") continue;
 
     if (classification === "flaky") {
-      const flakeRate = tally.passed / (tally.passed + tally.failed);
-      queue.confirmFlaky(testIdValue, { flakeRate, category: "unknown", notes: "awaiting hypothesis" });
-    } else if (classification === "broken") {
-      queue.markBroken(testIdValue, `always failed across ${tally.passed + tally.failed} rounds`);
-      tallies.delete(testIdValue);
-    } else {
-      tallies.delete(testIdValue); // "ignore": always passed; stop tracking, never promote
+      // Suspected only: confirmed (or ruled unstable_environment) after a state reset, by
+      // confirmSuspectedFlaky. The tally stays, so the evidence survives until then.
+      outcomes.push({ testId: testIdValue, classification: "suspected_flaky" });
+      continue;
     }
+    if (classification === "broken") {
+      queue.markBroken(testIdValue, `always failed across ${tally.passed + tally.failed} rounds`);
+    }
+    tallies.delete(testIdValue); // broken, or "ignore" (always passed): stop tracking, never promote
     outcomes.push({ testId: testIdValue, classification });
   }
   return outcomes;
@@ -192,11 +213,9 @@ export async function runFullSuiteRound(ctx: HunterContext, seed: number): Promi
   });
 
   const outcomes = applyObservations(result.cases, ctx.queue, ctx.tallies, ctx.minRounds);
-  const confirmed = outcomes.filter((outcome) => outcome.classification === "flaky").map((outcome) => outcome.testId);
   for (const brokenId of outcomes.filter((o) => o.classification === "broken").map((o) => o.testId)) {
     ctx.events.write({ agent: "hunter", task: brokenId, type: "marked_broken", detail: "always failed; report only" });
   }
-  await hypothesizeForConfirmed(confirmed, ctx.queue, ctx.tallies, ctx.agent, ctx.events);
   return outcomes;
 }
 
@@ -229,9 +248,7 @@ export async function runIsolatedRerun(ctx: HunterContext, testIdValue: string, 
   const outcomes = applyObservations([matching], ctx.queue, ctx.tallies, ctx.minRounds);
   const [outcome] = outcomes;
   if (!outcome) return null;
-  if (outcome.classification === "flaky") {
-    await hypothesizeForConfirmed([outcome.testId], ctx.queue, ctx.tallies, ctx.agent, ctx.events);
-  } else if (outcome.classification === "broken") {
+  if (outcome.classification === "broken") {
     ctx.events.write({ agent: "hunter", task: outcome.testId, type: "marked_broken", detail: "always failed; report only" });
   }
   return outcome;
@@ -261,6 +278,104 @@ export function selectIsolatedRerunCandidates(
     .sort((a, b) => b.passed + b.failed - (a.passed + a.failed))
     .slice(0, limit)
     .map((tally) => tally.testId);
+}
+
+/** Candidate tests whose accumulated rounds already say flaky, awaiting post-reset confirmation (most failures first). */
+export function selectSuspectedFlaky(
+  tallies: HunterTallyStore,
+  queue: QueueStore,
+  limit: number,
+  minRounds: number = MIN_ROUNDS
+): string[] {
+  return tallies
+    .listAll()
+    .filter((tally) => {
+      if (classify(tally, minRounds) !== "flaky") return false;
+      const task = queue.getByTestId(tally.testId);
+      return !task || task.state === "candidate";
+    })
+    .sort((a, b) => b.failed - a.failed)
+    .slice(0, limit)
+    .map((tally) => tally.testId);
+}
+
+export type ConfirmationVerdict = "flaky" | "unstable_environment";
+
+/** An InfrastructureFailureError for a failed state reset, so the hunt loop's backoff/halt applies. */
+function resetFailure(ctx: HunterContext, detail: string): InfrastructureFailureError {
+  const result: TestRunResult = {
+    exitCode: -1,
+    timedOut: false,
+    cases: [],
+    output: detail,
+    stdout: "",
+    stderr: detail,
+    durationMs: 0,
+    command: "role-state-reset",
+  };
+  return logInfrastructureFailure(ctx, result, infrastructureFailureKind(result) ?? "runner");
+}
+
+/**
+ * The confirmation step for one suspected-flaky test: reset the role's state (its own Redis DB and
+ * database, via ctx.resetState), then rerun the test in isolation `confirmationRuns` times. Flaky
+ * only if it still both passes and fails after the reset; otherwise the earlier failures came from
+ * state left behind by other tests or rounds, and it is marked unstable_environment (report only).
+ * Logs one flake_classified event with the before/after-reset pass/fail counts either way.
+ */
+export async function confirmSuspectedFlaky(ctx: HunterContext, testIdValue: string): Promise<ConfirmationVerdict | null> {
+  const before = ctx.tallies.get(testIdValue);
+  const task = ctx.queue.getByTestId(testIdValue);
+  if (!before || (task && task.state !== "candidate")) return null;
+
+  let reset: "done" | "unavailable" = "unavailable";
+  if (ctx.resetState) {
+    const outcome = await ctx.resetState();
+    if (!outcome.ok) throw resetFailure(ctx, `state reset failed before confirming ${testIdValue}: ${outcome.detail}`);
+    reset = "done";
+    ctx.events.write({ agent: "hunter", task: testIdValue, type: "state_reset", detail: outcome.detail });
+  }
+
+  const runs = ctx.confirmationRuns ?? DEFAULT_CONFIRMATION_RUNS;
+  const runOptions: RunTestsOptions = {
+    cwd: ctx.cwd,
+    filter: filterForTestId(testIdValue),
+    ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
+    ...(ctx.childEnv ? { env: ctx.childEnv } : {}),
+  };
+  let passed = 0;
+  let failed = 0;
+  let notRun = 0;
+  for (let i = 0; i < runs; i += 1) {
+    logRoundStarted(ctx, runOptions, "confirmation", testIdValue);
+    const result = await ctx.runner.run(runOptions);
+    const infraKind = infrastructureFailureKind(result);
+    if (infraKind) throw logInfrastructureFailure(ctx, result, infraKind);
+    const matching = result.cases.find((testCase) => buildTestId(testCase) === testIdValue);
+    const status = matching ? normalizeStatus(matching.status) : null;
+    if (status === "passed") passed += 1;
+    else if (status === "failed") {
+      failed += 1;
+      ctx.tallies.record(testIdValue, "failed", matching?.message); // more evidence for the hypothesis
+    } else notRun += 1;
+  }
+
+  const verdict: ConfirmationVerdict = passed > 0 && failed > 0 ? "flaky" : "unstable_environment";
+  const evidence = `afterReset passed=${passed} failed=${failed} notRun=${notRun} beforeReset passed=${before.passed} failed=${before.failed} reset=${reset}`;
+  ctx.events.write({ agent: "hunter", task: testIdValue, type: "flake_classified", detail: `verdict=${verdict} ${evidence}` });
+
+  if (verdict === "flaky") {
+    ctx.queue.confirmFlaky(testIdValue, {
+      flakeRate: passed / (passed + failed),
+      category: "unknown",
+      notes: `awaiting hypothesis; ${evidence}`,
+    });
+  } else {
+    ctx.queue.markUnstableEnvironment(testIdValue, `not flaky after a state reset; ${evidence}`);
+    ctx.tallies.delete(testIdValue);
+    ctx.events.write({ agent: "hunter", task: testIdValue, type: "marked_unstable_environment", detail: evidence });
+  }
+  return verdict;
 }
 
 /** Builds a `filter` argument for one test id ("Class::name"), escaping regex metacharacters in the name. */

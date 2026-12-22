@@ -152,21 +152,102 @@ describe("runHuntCycle / runHuntLoop", () => {
     expect(tallies.roundsSeen("FooTest::t")).toBe(0); // never tallied as a test failure
   });
 
-  it("confirms a test flaky across cycles once minRounds is reached, via the fake model, no network", async () => {
-    // Cycle 0: fails with a message the fake agent's keyword classifier recognizes. Cycle 1: passes.
-    // At minRounds=2 that's flaky.
-    const failingXml = '<testcase name="c" class="FooTest"><failure>Connection refused: redis</failure></testcase>';
-    process.env.NIGHTSHIFT_TEST_JUNIT = `<testsuite>${failingXml}</testsuite>`;
-    process.env.NIGHTSHIFT_TEST_EXIT = "1";
-    await runHuntCycle(ctx, { baseSeed: 1000, cycleNumber: 0, isolatedRerunsPerCycle: 0 });
+  describe("flake confirmation after a state reset", () => {
+    /** Each call emits the next status for FooTest::c (the last one repeats), counted in a file. */
+    function writeSequencePestBinary(statuses: readonly ("pass" | "fail")[]): string {
+      const path = join(dir, "seq-pest.mjs");
+      const counter = join(dir, "seq-counter");
+      writeFileSync(
+        path,
+        [
+          "#!/usr/bin/env node",
+          'import { existsSync, readFileSync, writeFileSync } from "node:fs";',
+          "const args = process.argv.slice(2);",
+          `const counter = ${JSON.stringify(counter)};`,
+          'const n = existsSync(counter) ? Number(readFileSync(counter, "utf8")) : 0;',
+          "writeFileSync(counter, String(n + 1));",
+          `const statuses = ${JSON.stringify(statuses)};`,
+          "const status = statuses[Math.min(n, statuses.length - 1)];",
+          "const xml = status === 'pass'",
+          "  ? '<testcase name=\"c\" class=\"FooTest\"/>'",
+          "  : '<testcase name=\"c\" class=\"FooTest\"><failure>timed out talking to redis</failure></testcase>';",
+          'writeFileSync(args[args.indexOf("--log-junit") + 1], `<testsuite>${xml}</testsuite>`, "utf8");',
+          "process.exit(status === 'pass' ? 0 : 1);",
+          "",
+        ].join("\n"),
+        "utf8"
+      );
+      chmodSync(path, 0o755);
+      return path;
+    }
 
-    process.env.NIGHTSHIFT_TEST_JUNIT = `<testsuite>${caseXml("c", "FooTest", false)}</testsuite>`;
-    process.env.NIGHTSHIFT_TEST_EXIT = "0";
-    await runHuntCycle(ctx, { baseSeed: 1000, cycleNumber: 1, isolatedRerunsPerCycle: 0 });
+    let resets: number;
+    function confirmingContext(statuses: readonly ("pass" | "fail")[], resetOk = true): HunterContext {
+      resets = 0;
+      return {
+        ...ctx,
+        runner: new PestRunner({ pestBinary: writeSequencePestBinary(statuses) }),
+        confirmationRuns: 4,
+        resetState: () => {
+          resets += 1;
+          return Promise.resolve({ ok: resetOk, detail: resetOk ? "db=nightshift_test_hunter redisDb=12" : "migrate:fresh exited 1" });
+        },
+      };
+    }
 
-    const task = queue.getByTestId("FooTest::c");
-    expect(task?.state).toBe("confirmed_flaky");
-    expect(task?.category).toBe("external_service"); // the (fake) Hunter agent classified the evidence
+    async function twoCycles(confirmCtx: HunterContext): Promise<void> {
+      await runHuntCycle(confirmCtx, { baseSeed: 1000, cycleNumber: 0, isolatedRerunsPerCycle: 0 });
+      await runHuntCycle(confirmCtx, { baseSeed: 1000, cycleNumber: 1, isolatedRerunsPerCycle: 0 });
+    }
+
+    it("confirms flaky only when it still both passes and fails after the reset, and logs the counts", async () => {
+      // rounds 1-2 (full suite): fail, pass -> suspected at minRounds=2; then 4 post-reset reruns: fail, pass, fail, pass
+      await twoCycles(confirmingContext(["fail", "pass", "fail", "pass", "fail", "pass"]));
+
+      const task = queue.getByTestId("FooTest::c");
+      expect(task?.state).toBe("confirmed_flaky");
+      expect(task?.category).toBe("external_service"); // the (fake) Hunter agent classified the evidence
+      expect(resets).toBe(1);
+
+      const events = readEvents(eventsPath);
+      const classified = events.find((e) => e.type === "flake_classified");
+      expect(classified?.detail).toBe(
+        "verdict=flaky afterReset passed=2 failed=2 notRun=0 beforeReset passed=1 failed=1 reset=done"
+      );
+      // the reset happens before every confirmation rerun
+      const resetIdx = events.findIndex((e) => e.type === "state_reset");
+      const firstConfirmation = events.findIndex((e) => e.type === "round_started" && e.detail.includes("mode=confirmation"));
+      expect(resetIdx).toBeGreaterThanOrEqual(0);
+      expect(resetIdx).toBeLessThan(firstConfirmation);
+    });
+
+    it("marks unstable_environment (not flaky) when the failures disappear after the reset", async () => {
+      // rounds 1-2: fail, pass -> suspected; after the reset it always passes
+      await twoCycles(confirmingContext(["fail", "pass", "pass"]));
+
+      const task = queue.getByTestId("FooTest::c");
+      expect(task?.state).toBe("unstable_environment");
+      expect(task?.notes).toContain("afterReset passed=4 failed=0");
+      expect(tallies.get("FooTest::c")).toBeNull();
+      const events = readEvents(eventsPath);
+      expect(events.find((e) => e.type === "flake_classified")?.detail).toContain("verdict=unstable_environment afterReset passed=4 failed=0");
+      expect(events.some((e) => e.type === "marked_unstable_environment")).toBe(true);
+      expect(events.some((e) => e.type === "confirmed_flaky")).toBe(false);
+    });
+
+    it("a failed reset is an infrastructure failure: nothing is confirmed, the test stays a candidate", async () => {
+      const confirmCtx = confirmingContext(["fail", "pass", "fail", "pass"], false);
+      await runHuntCycle(confirmCtx, { baseSeed: 1000, cycleNumber: 0, isolatedRerunsPerCycle: 0 });
+
+      await expect(runHuntCycle(confirmCtx, { baseSeed: 1000, cycleNumber: 1, isolatedRerunsPerCycle: 0 })).rejects.toThrow(
+        /test runner failed/
+      );
+
+      expect(queue.getByTestId("FooTest::c")?.state).toBe("candidate");
+      const infra = readEvents(eventsPath).find((e) => e.type === "infrastructure_failure");
+      expect(infra?.detail).toContain("command=role-state-reset");
+      expect(infra?.detail).toContain("migrate:fresh exited 1");
+    });
   });
 
   it("runHuntLoop runs cycles until shouldStop() says to, and returns the next cycle number", async () => {

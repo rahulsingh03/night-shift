@@ -1,7 +1,6 @@
 import { join } from "node:path";
 import { NIGHTSHIFT_PACKAGE_ROOT } from "../config/env.js";
-import { spawnWithTimeout } from "../testrunner/spawnWithTimeout.js";
-import { truncateOutput } from "../testrunner/outputTruncation.js";
+import { runPhpMarkerScript } from "./phpMarkerScript.js";
 import type { WorkerRole } from "./Supervisor.js";
 
 export const ROLE_DB_CANARY_SCRIPT = join(NIGHTSHIFT_PACKAGE_ROOT, "php", "role-db-canary.php");
@@ -49,22 +48,17 @@ interface CanaryPayload {
  */
 export async function runRoleDbCanary(options: RoleDbCanaryOptions): Promise<RoleDbCanaryResult> {
   const { role } = options;
-  const { exitCode, output } = await spawnWithTimeout(
-    options.phpBinary ?? "php",
-    [options.scriptPath ?? ROLE_DB_CANARY_SCRIPT, options.appPath, options.expectedDatabase, String(options.expectedRedisDb)],
-    { cwd: options.appPath, timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS, env: options.childEnv }
-  );
-
-  const markerLine = output.split("\n").find((line) => line.startsWith(MARKER));
-  if (!markerLine) {
-    return { role, ok: false, detail: `canary produced no result (exit ${exitCode}): ${truncateOutput(output.trim(), 800)}` };
-  }
-  let payload: CanaryPayload;
-  try {
-    payload = JSON.parse(markerLine.slice(MARKER.length)) as CanaryPayload;
-  } catch {
-    return { role, ok: false, detail: `canary result was not valid JSON (exit ${exitCode})` };
-  }
+  const run = await runPhpMarkerScript<CanaryPayload>({
+    script: options.scriptPath ?? ROLE_DB_CANARY_SCRIPT,
+    args: [options.appPath, options.expectedDatabase, String(options.expectedRedisDb)],
+    cwd: options.appPath,
+    env: options.childEnv,
+    marker: MARKER,
+    timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    ...(options.phpBinary ? { phpBinary: options.phpBinary } : {}),
+  });
+  if (!run.parsed) return { role, ok: false, detail: `canary ${run.detail}` };
+  const { exitCode, payload } = run;
 
   const observed = `connection=${payload.connection ?? "?"} resolvedDb=${payload.resolved_database ?? "?"} connectedDb=${payload.connected_database ?? "?"} redisDb=${payload.redis_db ?? "?"}`;
   const fields = {
