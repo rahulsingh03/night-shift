@@ -46,7 +46,7 @@ export interface IsolationOptions {
   readonly nightShiftRoot?: string;
   /**
    * Extra absolute repo roots a worktree destination must never resolve into, in addition to
-   * targetRepoPath and the built-in {@link PROTECTED_REPO_PATHS}. Checked by realpath, so a symlink
+   * targetRepoPath (config's PROTECTED_REPO_PATHS). Checked by realpath, so a symlink
    * cannot be used to route around the guard.
    */
   readonly protectedRepoPaths?: readonly string[];
@@ -208,19 +208,11 @@ function looksLikeWorktreeDir(worktreePath: string): boolean {
 }
 
 /**
- * Repo roots a worktree destination must never resolve into, on top of targetRepoPath -- a
- * hard-coded backstop that is always checked, never something a bad workRoot or config value can
- * override. Empty by default; a caller that knows about other repos it must protect adds to it via
- * `IsolationOptions.protectedRepoPaths` (both lists are checked together).
- */
-export const PROTECTED_REPO_PATHS: readonly string[] = [];
-
-/**
  * The hard guard behind every worktree destination this module builds, run before any worktree is
  * created or moved (for both the fresh-create and recreate paths): the destination must resolve
  * (by realpath, so a symlink cannot route around it) inside Night Shift's own `workRootAbs`, and
- * must not resolve inside the target repo's own checkout or any entry of {@link PROTECTED_REPO_PATHS}
- * / `options.protectedRepoPaths`. This is the backstop against a misconfigured or relative workRoot
+ * must not resolve inside the target repo's own checkout or any `options.protectedRepoPaths` entry
+ * (config's PROTECTED_REPO_PATHS). This is the backstop against a misconfigured or relative workRoot
  * ever landing a worktree inside the target repo (or another protected repo) again.
  */
 function assertWorktreeDestinationSafe(options: IsolationOptions, workRootAbs: string, worktreePath: string): void {
@@ -228,7 +220,7 @@ function assertWorktreeDestinationSafe(options: IsolationOptions, workRootAbs: s
     throw new Error(`Refusing to use a non-absolute worktree destination "${worktreePath}".`);
   }
   const realCandidate = tryRealpath(worktreePath);
-  const protectedRoots = [options.targetRepoPath, ...PROTECTED_REPO_PATHS, ...(options.protectedRepoPaths ?? [])];
+  const protectedRoots = [options.targetRepoPath, ...(options.protectedRepoPaths ?? [])];
   for (const protectedPath of protectedRoots) {
     const realProtected = tryRealpath(protectedPath);
     if (realCandidate === realProtected || isPathInside(realProtected, realCandidate)) {

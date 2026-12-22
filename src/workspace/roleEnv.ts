@@ -42,7 +42,7 @@ export function roleIsolationEnv(role: WorkerRole, config: RoleEnvConfig): Recor
  * never overwrites one), so these win over any file, and phpunit.nightshift.xml no longer pins
  * DB_DATABASE / REDIS_DB. Contains DB_PASSWORD when configured: hand it only to spawn, never log it.
  */
-export function buildRoleChildEnv(
+export function roleEnv(
   role: WorkerRole,
   config: RoleEnvConfig,
   base: NodeJS.ProcessEnv = process.env

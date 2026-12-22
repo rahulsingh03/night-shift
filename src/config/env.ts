@@ -4,7 +4,8 @@
  * an environment variable or a documented, named default.
  */
 
-import { isAbsolute, resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { isAbsolute, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /**
@@ -76,6 +77,11 @@ export interface NightShiftConfig {
   readonly workRoot: string;
   /** Absolute Night Shift package root every relative path setting above was resolved against. */
   readonly nightShiftRoot: string;
+  /**
+   * PROTECTED_REPO_PATHS: absolute repo roots Night Shift must never run against (TARGET_REPO_PATH
+   * may not be one or sit inside one) and never place a worktree in. Comma-separated in the env.
+   */
+  readonly protectedRepoPaths: readonly string[];
   /** True when the run must make no real model calls and spend nothing. */
   readonly fakeModel: boolean;
   /**
@@ -141,6 +147,62 @@ function readFlag(env: NodeJS.ProcessEnv, name: string): boolean {
   return raw === "1" || raw === "true";
 }
 
+/** Parses PROTECTED_REPO_PATHS (comma-separated); every entry must be absolute, never guessed against a cwd. */
+function readProtectedRepoPaths(env: NodeJS.ProcessEnv): string[] {
+  const raw = env.PROTECTED_REPO_PATHS?.trim();
+  if (!raw) return [];
+  const entries = raw.split(",").map((entry) => entry.trim()).filter((entry) => entry.length > 0);
+  for (const entry of entries) {
+    if (!isAbsolute(entry)) {
+      throw new NightShiftConfigError(`PROTECTED_REPO_PATHS entries must be absolute paths; got ${JSON.stringify(entry)}.`);
+    }
+  }
+  return entries.map((entry) => resolve(entry));
+}
+
+function realOrResolved(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/** The protected path `candidate` resolves to or inside (by realpath), or null. */
+export function findProtectedRoot(candidate: string, protectedRepoPaths: readonly string[]): string | null {
+  const realCandidate = realOrResolved(candidate);
+  for (const protectedPath of protectedRepoPaths) {
+    const realProtected = realOrResolved(protectedPath);
+    const withSep = realProtected.endsWith(sep) ? realProtected : realProtected + sep;
+    if (realCandidate === realProtected || realCandidate.startsWith(withSep)) return protectedPath;
+  }
+  return null;
+}
+
+/**
+ * A one-line, secret-free description of the resolved config for the config_resolved event:
+ * the DB password is reported only as set/unset, never its value.
+ */
+export function redactedConfigSummary(config: NightShiftConfig): string {
+  return [
+    `targetRepoPath=${config.targetRepoPath}`,
+    `appSubdir=${config.appSubdir}`,
+    `targetAdapter=${config.targetAdapter}`,
+    `model=${config.omegaModel ?? "none"}`,
+    `fakeModel=${config.fakeModel}`,
+    `runHours=${config.runHours}`,
+    `maxUsd=${config.maxUsd}`,
+    `db=${config.dbHost}:${config.dbPort}`,
+    `dbUsername=${config.dbUsername ?? "unset"}`,
+    `dbPassword=${config.dbPassword === undefined ? "unset" : "[redacted]"}`,
+    `redis=${config.redisHost}:${config.redisPort}`,
+    `dbPrefix=${config.dbPrefix}`,
+    `workRoot=${config.workRoot}`,
+    `runsRoot=${config.runsRoot}`,
+    `protectedRepoPaths=${config.protectedRepoPaths.length > 0 ? config.protectedRepoPaths.join(",") : "none"}`,
+  ].join(" ");
+}
+
 /** Resolves a path setting to absolute against `root`; an already-absolute value is only normalized. */
 function toAbsolute(root: string, value: string): string {
   return isAbsolute(value) ? resolve(value) : resolve(root, value);
@@ -152,6 +214,8 @@ function toAbsolute(root: string, value: string): string {
  * workRoot, runsRoot and queueDbPath are always returned absolute, resolved once here against
  * `nightShiftRoot` (default {@link NIGHTSHIFT_PACKAGE_ROOT}), so every process -- supervisor and
  * each worker -- derives byte-identical absolute paths no matter what its own cwd is.
+ * The result is frozen: config is resolved once and never mutated afterwards. Refuses (throws) when
+ * TARGET_REPO_PATH resolves to or inside any PROTECTED_REPO_PATHS entry.
  */
 export function loadConfig(
   env: NodeJS.ProcessEnv = process.env,
@@ -165,11 +229,21 @@ export function loadConfig(
     );
   }
 
-  return {
+  // Absolute too: it is git's cwd for every worktree command. A relative value keeps its old
+  // meaning (relative to where the operator launched Night Shift) but is fixed once, here.
+  const targetRepoPath = resolve(readRequired(env, "TARGET_REPO_PATH"));
+  const protectedRepoPaths = Object.freeze(readProtectedRepoPaths(env));
+  const protectedHit = findProtectedRoot(targetRepoPath, protectedRepoPaths);
+  if (protectedHit !== null) {
+    throw new NightShiftConfigError(
+      `TARGET_REPO_PATH ${JSON.stringify(targetRepoPath)} is, or is inside, protected repo ${JSON.stringify(protectedHit)} (PROTECTED_REPO_PATHS); refusing to start.`
+    );
+  }
+
+  return Object.freeze({
     omegaModel,
-    // Absolute too: it is git's cwd for every worktree command. A relative value keeps its old
-    // meaning (relative to where the operator launched Night Shift) but is fixed once, here.
-    targetRepoPath: resolve(readRequired(env, "TARGET_REPO_PATH")),
+    targetRepoPath,
+    protectedRepoPaths,
     appSubdir: env.TARGET_APP_SUBDIR?.trim() || DEFAULT_APP_SUBDIR,
     targetAdapter: readTargetAdapter(env),
     targetTestCommand: env.TARGET_TEST_COMMAND?.trim() || undefined,
@@ -193,5 +267,5 @@ export function loadConfig(
     nightShiftRoot,
     fakeModel,
     maxTokensPerTask: readPositiveNumber(env, "NIGHTSHIFT_MAX_TOKENS_PER_TASK", DEFAULT_MAX_TOKENS_PER_TASK),
-  };
+  });
 }

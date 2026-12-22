@@ -11,7 +11,7 @@ import type { TestFrameworkAdapter } from "../adapters/types.js";
 import { SpendLedger } from "./spendLedger.js";
 import { runPathsFor, type RunPaths } from "./paths.js";
 import { worktreeEnv } from "../workspace/isolation.js";
-import { buildRoleChildEnv } from "../workspace/roleEnv.js";
+import { roleEnv } from "../workspace/roleEnv.js";
 
 /**
  * Builds the one TestFrameworkAdapter a run's Hunter and Fixer share, from TARGET_ADAPTER (default
@@ -57,7 +57,7 @@ export function buildHunterResources(config: NightShiftConfig, runId: string): H
   const events = EventLog.forRun(runId, "hunter", { runsRoot: config.runsRoot });
   const spendLedger = new SpendLedger(paths.spendLedgerPath);
   const runner = selectConfiguredAdapter(config);
-  const childEnv = buildRoleChildEnv("hunter", config);
+  const childEnv = roleEnv("hunter", config);
 
   const agent = config.fakeModel
     ? new FakeHunterAgent()
@@ -104,7 +104,7 @@ export function buildFixerResources(config: NightShiftConfig, runId: string, bas
   const events = EventLog.forRun(runId, "fixer", { runsRoot: config.runsRoot });
   const spendLedger = new SpendLedger(paths.spendLedgerPath);
   const runner = selectConfiguredAdapter(config);
-  const childEnv = buildRoleChildEnv("fixer", config);
+  const childEnv = roleEnv("fixer", config);
 
   const agent = config.fakeModel
     ? new FakeFixerAgent()

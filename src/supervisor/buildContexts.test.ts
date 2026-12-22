@@ -59,6 +59,7 @@ describe("buildHunterResources / buildFixerResources", () => {
       nightShiftRoot: root,
       dbUsername: undefined,
       dbPassword: undefined,
+      protectedRepoPaths: [],
       fakeModel: true,
       maxTokensPerTask: 200_000,
     };

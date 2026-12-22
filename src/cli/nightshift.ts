@@ -4,12 +4,13 @@ import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadConfig } from "../config/env.js";
+import { loadConfig, redactedConfigSummary } from "../config/env.js";
+import { loadRepoDotenv } from "../config/loadDotenv.js";
 import { EventLog } from "../events/EventLog.js";
 import { isFailedStopReason, Supervisor, type WorkerRole } from "../supervisor/Supervisor.js";
 import { checkWorkerContexts } from "../supervisor/workerContextCheck.js";
 import { runRoleDbCanary } from "../supervisor/roleDbCanary.js";
-import { buildRoleChildEnv } from "../workspace/roleEnv.js";
+import { roleEnv } from "../workspace/roleEnv.js";
 import { worktreeEnv } from "../workspace/isolation.js";
 import { createRun, generateRunId, loadRun, runExists } from "../supervisor/RunStore.js";
 import { selectConfiguredAdapter } from "../supervisor/buildContexts.js";
@@ -87,11 +88,13 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     type: args.resumeRunId ? "run_resumed" : "run_started",
     detail: `runId=${runId} fakeModel=${config.fakeModel} maxUsd=${config.maxUsd} deadlineAt=${record.deadlineAt}`,
   });
+  events.write({ agent: "supervisor", task: null, type: "config_resolved", detail: redactedConfigSummary(config) });
 
   const handles = setupIsolatedWorkspaces({
     targetRepoPath: config.targetRepoPath,
     workRoot: config.workRoot,
     nightShiftRoot: config.nightShiftRoot,
+    protectedRepoPaths: config.protectedRepoPaths,
     baseCommit: record.baseCommit,
     dbPrefix: config.dbPrefix,
     cachePrefix: config.cachePrefix,
@@ -146,7 +149,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     const canary = await runRoleDbCanary({
       role: handle.role,
       appPath: handle.appPath,
-      childEnv: buildRoleChildEnv(handle.role, config),
+      childEnv: roleEnv(handle.role, config),
       expectedDatabase: expected.dbDatabase,
       expectedRedisDb: expected.redisDb,
     });
@@ -199,6 +202,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  loadRepoDotenv(); // real env vars win; workers inherit the merged env through spawn
   main().catch((error: unknown) => {
     process.stderr.write(`nightshift: fatal: ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
     process.exitCode = 1;

@@ -14,7 +14,8 @@
     "lint:fix": "eslint . --ext .ts --fix",
     "test": "vitest run --coverage",
     "test:watch": "vitest",
-    "nightshift": "tsx --env-file=.env src/cli/nightshift.ts",
+    "nightshift": "tsx src/cli/nightshift.ts",
+    "nightshift:doctor": "tsx src/cli/doctor.ts",
     "reconcile": "tsx src/cli/reconcile.ts",
     "pull-the-plug": "bash scripts/pull-the-plug.sh"
   },
