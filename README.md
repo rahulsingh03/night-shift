@@ -1,173 +1,492 @@
 # Night Shift: Flaky Test Hunter
 
-An unattended team of [Omega](https://github.com/future-agi/omega) agents that spends a long
-night working on a separate target repo (named by `TARGET_REPO_PATH`): hunting flaky tests,
-confirming them with repeated runs, fixing them, proving every fix with code (never with the
-model's own say-so), and leaving a timestamped, append-only run log. The target's stack is a
-configuration choice (`TARGET_ADAPTER`, see below), not a code change: **Drop** (Laravel/Pest) is
-the first supported target and the one every milestone below was built and tested against, with a
-pytest adapter and a generic-command adapter for any other stack (see `src/adapters/`).
+Night Shift is a small team of AI agents that works on **another project's test suite** while you
+are away. It runs the suite again and again, finds the tests that sometimes pass and sometimes fail
+(flaky tests), tries to fix them, and proves each fix by running the tests many more times. In the
+morning you get a short report and a git branch per fix to review.
 
-This repo is independent of the target repo. Night Shift never edits Drop's main checkout or its
-`.env`; all work happens in isolated `git worktree`s under `.work/<role>`.
+- It never touches your project's main checkout, its branches or its `.env`. All work happens in
+  separate copies (git worktrees) inside Night Shift's own `.work/` folder.
+- A fix is accepted by **plain code**, never because the AI says it is done.
+- It never merges anything. You review each fix branch and merge it yourself.
 
-## Status
+The first supported project type is **Laravel with Pest/PHPUnit** (it was built and tested against
+a Laravel app called Drop). There is also a pytest adapter and a "run any command" adapter, with
+limits described in [Limitations](#limitations).
 
-**M1 (Foundation), M2 (Hunter), M3 (Fixer + Verifier) and M4 (Supervisor, resume, pull-the-plug)
-are all built and tested.**
+---
 
-## Judges: start here
+## Contents
 
-The doctor checks everything a run needs and says how to fix whatever is missing. It starts no run,
-but makes one tiny model call to prove the key works (none in fake-model mode).
+1. [What happens during one night](#what-happens-during-one-night)
+2. [What you need](#what-you-need)
+3. [Quick start](#quick-start)
+4. [How it works](#how-it-works)
+5. [Reading the results](#reading-the-results)
+6. [Commands](#commands)
+7. [Settings](#settings)
+8. [Safety](#safety)
+9. [Troubleshooting](#troubleshooting)
+10. [Working on Night Shift itself](#working-on-night-shift-itself)
+11. [Limitations](#limitations)
+
+---
+
+## What happens during one night
+
+1. You point Night Shift at your project (`TARGET_REPO_PATH`) and start it.
+2. It makes two private copies of your project at the same commit: one for the **Hunter**, one for
+   the **Fixer**.
+3. The **Hunter** runs the whole test suite over and over, each time in a different random order,
+   and counts how often each test passes and fails.
+4. A test that has both passed and failed after at least 10 rounds is double-checked, then marked
+   **confirmed flaky** and put in a queue. The Hunter's AI writes a short guess at the cause
+   (timing, test order, race condition, randomness, external service...).
+5. The **Fixer** takes a test from the queue, and its AI reads the code and edits it.
+6. The **Verifier** (plain code) checks the edit: the test must still exist, must not be skipped,
+   must keep its assertions, and must then pass **50 times alone and 10 times in the full suite**.
+7. A passing fix is committed on its own branch, `nightshift/fix-<test-name>`. A failing one is
+   thrown away and the test goes back in the queue. After 3 failed attempts it is marked
+   **needs a human**.
+8. When the time or money budget runs out, everything stops cleanly and a **morning report** is
+   written.
+
+---
+
+## What you need
+
+| Tool | Why |
+| --- | --- |
+| Node.js **22.18 or newer** | Night Shift itself is TypeScript, run with Node. |
+| git | Worktrees, branches and commits. |
+| PHP, Composer | To run a Laravel project's tests (Pest/PHPUnit). |
+| MySQL and Redis | The ones your project's tests already use (for example in Docker). Night Shift creates its **own** test databases there and never uses yours. |
+| A model API key | OpenAI, Anthropic or OpenRouter. Not needed for a trial run with `--fake-model`. |
+
+Your project must be a git repository, and its test suite must already run on your machine.
+
+---
+
+## Quick start
+
+### 1. Clone and install
 
 ```bash
+git clone git@github.com:rahulsingh03/night-shift.git
+cd night-shift
 npm install
-cp .env.example .env                        # then replace the placeholders
-npm run nightshift:doctor                   # add "-- --fake-model" to skip the model key and call
-npm run nightshift -- --fake-model          # a first run with no model calls and no spend
 ```
 
-Night Shift needs its own MySQL user, able to touch only its own test databases
-(`nightshift_test_hunter` and `nightshift_test_fixer`, which it creates itself). As a MySQL admin:
+### 2. Create your settings file
+
+```bash
+cp .env.example .env
+```
+
+Open `.env` and replace the placeholders. The uncommented lines are required:
+
+```dotenv
+TARGET_REPO_PATH=/absolute/path/to/your-project   # must be an absolute path
+TARGET_APP_SUBDIR=backend                         # folder with composer.json and phpunit.xml
+NIGHTSHIFT_DB_HOST=127.0.0.1
+NIGHTSHIFT_DB_PORT=3306
+NIGHTSHIFT_DB_USERNAME=nightshift
+NIGHTSHIFT_DB_PASSWORD=your-nightshift-db-password
+NIGHTSHIFT_REDIS_HOST=127.0.0.1
+NIGHTSHIFT_REDIS_PORT=6379
+OMEGA_MODEL=openai:gpt-4o-mini                    # provider:model, never a key
+```
+
+Then add the key that matches your model: `OPENAI_API_KEY` for `openai:...`, `ANTHROPIC_API_KEY`
+for `anthropic:...`, or `OPENROUTER_API_KEY` for `openrouter:...`. `.env` is git-ignored, so it is
+never committed. A real environment variable always wins over the same name in `.env`.
+
+### 3. Create a MySQL user for Night Shift
+
+Night Shift needs its own MySQL user that can only touch its own test databases
+(`nightshift_test_hunter` and `nightshift_test_fixer`, which it creates itself). Run this as a
+MySQL admin:
 
 ```sql
 CREATE USER 'nightshift'@'%' IDENTIFIED BY 'choose-a-password';
 GRANT ALL PRIVILEGES ON `nightshift\_test\_%`.* TO 'nightshift'@'%';
 ```
 
-Put the same name and password in `NIGHTSHIFT_DB_USERNAME` and `NIGHTSHIFT_DB_PASSWORD`. The host is
-`'%'` because a MySQL in Docker sees connections from your machine as coming from another address;
-for a MySQL installed directly on it, use `'localhost'` and `'127.0.0.1'` instead.
+Use the same name and password in `NIGHTSHIFT_DB_USERNAME` and `NIGHTSHIFT_DB_PASSWORD`. The host is
+`'%'` because a MySQL in Docker sees your machine as another address. For a MySQL installed
+directly on your machine, use `'localhost'` and `'127.0.0.1'` instead. Never use `root`.
 
-## Running it
+### 4. Run the doctor
 
 ```bash
-npm run typecheck
-npm test                       # unit tests + coverage (lcov written to coverage/)
-npm run lint
-
-npm run nightshift                              # start a new run
-npm run nightshift -- --fake-model              # start a run with no model calls, no spend
-npm run nightshift -- --resume <run-id>         # continue a run after a crash or a stop
-bash scripts/pull-the-plug.sh [wait-seconds]    # kill -9 everything, resume, verify, PASS/FAIL
+npm run nightshift:doctor
 ```
 
-A resumed run keeps the model, fake-model mode, budget (`MAX_USD`) and hours (`RUN_HOURS`) saved in its
-`run.json`. If a flag, the shell or `.env` now says something different, `--resume` refuses and names
-the difference; add `--override-model` to switch all of them to the current values.
+The doctor checks everything a run needs and prints `PASS`, `WARN` or `FAIL` for each item, with a
+hint for every failure: Node version, git, PHP, Composer, your settings, the target repo, the MySQL
+login, Redis, the work folder, the model key, and one tiny model call to prove the key works. It
+starts no run. Add `-- --fake-model` to skip the two model checks.
 
-Every run's state lives under `runs/<run-id>/`: `run.json` (the run record: deadline, budget,
-status), `events.jsonl` (the append-only log), `queue.sqlite` (the task database, shared by both
-roles), `hunter-tallies.sqlite` (Hunter's pass/fail counts, separate so `QueueStore` stays the only
-writer of the task table), and `spend.jsonl` (the cross-process spend ledger).
+### 5. Try a run with no AI and no cost
 
-## Architecture
+```bash
+npm run nightshift -- --fake-model
+```
 
-| Module | Responsibility |
+The agents are replaced by stand-ins that make no model calls. The Hunter still runs your real
+tests and finds real flaky tests; the Fixer just makes no edits, so nothing gets fixed. This is
+the safe way to see the whole pipeline work. Press **Ctrl-C** to stop; it shuts down cleanly.
+
+### 6. The real run
+
+```bash
+npm run nightshift
+```
+
+By default it runs for **6 hours** of active time or until **$5** is spent, whichever comes first
+(`RUN_HOURS`, `MAX_USD`). It prints its run id, for example `run-20261222-161000`. If it stops
+early (a crash, a reboot, Ctrl-C), continue the same run with
+`npm run nightshift -- --resume <run-id>`.
+
+---
+
+## How it works
+
+### The big picture
+
+```
+                      npm run nightshift
+                              │
+                     ┌────────▼────────┐
+                     │   Supervisor    │  starts and watches the workers,
+                     │                 │  enforces time and money limits
+                     └───┬─────────┬───┘
+              ┌──────────┘         └──────────┐
+     ┌────────▼────────┐             ┌────────▼────────┐
+     │     Hunter      │   queue     │      Fixer      │
+     │ finds flaky     ├────────────►│ edits the code, │
+     │ tests           │ (SQLite)    │ then Verifier   │
+     └────────┬────────┘             └────────┬────────┘
+              │                               │
+      .work/hunter (copy)             .work/fixer (copy)
+      own test DB + Redis prefix      own test DB + Redis prefix
+```
+
+Each box is a separate operating-system process. They share only two files: the task queue
+(`queue.sqlite`) and the spend ledger (`spend.jsonl`), both under `runs/<run-id>/`.
+
+### Step 0: setting up (before any test runs)
+
+1. **Lock.** Only one run may be alive at a time. A second start (or `--resume`) is refused and
+   names the run and processes already running.
+2. **Copies.** Two git worktrees are created from your project at one pinned commit:
+   `.work/hunter` and `.work/fixer`. Both see exactly the same code. Your own checkout is untouched.
+3. **Isolation.** Each copy gets its own `.env.testing` and a generated `phpunit.nightshift.xml`,
+   so the Hunter uses database `nightshift_test_hunter` and the Fixer `nightshift_test_fixer`, each
+   with its own Redis, cache and queue prefix. The two never share data, and neither uses your
+   project's own databases. Files your tests need but git does not track (for example built
+   frontend assets) can be copied in with `TARGET_CLONE_PATHS`.
+4. **Checks.** The test runner must start (`pest --version`), and for Laravel projects each role's
+   database must accept a login. If anything fails, the run stops here with one clear message.
+
+### Step 1: the Hunter finds flaky tests
+
+The Hunter repeats one **cycle** until the run ends:
+
+1. Run the **whole suite once in a random order**, with a new seed every time.
+2. Record each test's result (pass or fail) and a few failure messages.
+3. Re-run a few tests **on their own**, the ones closest to a verdict.
+4. Judge each test with a fixed rule (plain code, no AI):
+
+| What the test did over 10 or more rounds | Verdict |
 | --- | --- |
-| **M1 — Foundation** | |
-| `src/queue/QueueStore.ts` | The only module that writes the task database. Atomic claim-with-lease so a dead worker's task is recoverable; state machine `candidate -> confirmed_flaky -> fixing -> fixed \| needs_human`, plus `candidate -> broken` (report only). |
-| `src/events/EventLog.ts` | Append-only JSONL run log at `runs/<run-id>/events.jsonl`, with a 60s heartbeat and truncation so no event carries full suite output. The test command is logged once per role at startup (`round_template`); each round then logs only its mode, seed, test and result. |
-| `src/events/humanLog.ts` | `runs/night-shift.log`, the short log for people, shared by all runs: findings, task state changes, crashes, restarts, run starts/resumes/stops, and one `status` line every 15 minutes. Individual rounds are only in `events.jsonl`. |
-| `src/workspace/isolation.ts` | Creates one `git worktree` per role, pinned to the same base commit, each with its own `.env.testing`, a generated `phpunit.nightshift.xml` (strips the target's own hardcoded DB/Redis overrides so isolation actually takes effect), and a `vendor/` symlink back to the target (no per-worktree `composer install`). Idempotent: a `--resume` reuses an existing worktree instead of recreating it. |
-| `src/config/env.ts` | Reads every setting from the environment. Nothing is hardcoded. |
-| **M2 — Hunter** | |
-| `src/testrunner/PestRunner.ts`, `junit.ts` | Runs the target's test suite (random order, or one test by filter) with a timeout on every call, and parses PHPUnit's own `--log-junit` XML rather than its colored terminal text; `junit.ts`'s parser is plain JUnit XML, so every adapter below reuses it unchanged. |
-| **Stack adapters** (`src/adapters/`) | `TestFrameworkAdapter`: `detect`, `setup`, `run` (returning per-test results), `isolationEnv`, `cheatPatterns`. Hunter, Fixer and the Verifier depend only on this interface, never on one stack's runner directly. `PestAdapter` wraps `PestRunner` (Drop's own stack); `PytestAdapter` runs `pytest --junitxml=...` (Hunter/Verifier work end-to-end; the Fixer's PSR-4 file lookup is still PHP-specific, so fixing a confirmed-flaky Python test currently reports `no_source_file`); `GenericCommandAdapter` runs an operator-supplied shell command template (`TARGET_TEST_COMMAND`) and reads back JUnit XML it wrote. `selectAdapter.ts` picks one from `TARGET_ADAPTER` (`auto` detects Pest, then pytest, then — only if configured — generic). |
-| `src/hunter/classify.ts` | The brief's plain-code rule: 10+ rounds, at least one pass and one fail -> flaky; all-fail -> broken (report only); all-pass -> ignore. A suspected test that then only ever passes alone is run in 5 full suites with fixed seeds: failing there makes it `order_dependent`, a kind of flaky that is enqueued the same way. |
-| `src/hunter/HunterTallyStore.ts` | Durable per-test pass/fail counts and a bounded sample of failure messages, kept outside the task table so `QueueStore` stays its only writer. |
-| `src/hunter/HunterAgent.ts` | The LLM step: after a test is confirmed flaky, reads the evidence and writes a hypothesis (category + notes). `RealHunterAgent` calls a real model through Omega's `runAgent`, offered `read_file`, `run_tests` (both sandboxed to Hunter's own worktree) and the one `queue_recordHypothesis` tool — Hunter has no write tool at all. `FakeHunterAgent` is the `--fake-model` stand-in. |
-| `src/hunter/huntLoop.ts` | The loop: a full-suite round with a fresh seed, then isolated reruns of the tests closest to a verdict. Never sleeps to fill time; a cycle with nothing to confirm still did real work. A cycle whose adapter call is an infrastructure failure (see below) is never treated as a round: it backs off exponentially, and halts the worker for good — a `worker_halted` event, never restarted by the supervisor — after 5 in a row (3 for database/Redis connectivity). Only the environment, or the whole suite not running, counts; a failure tied to one test does not, and any real test run resets the count. Every cycle is also floored at 1s apart, so even an instantly-failing runner cannot hot-loop. |
-| `src/hunter/soak.ts` | The 15-minute `status` line (rounds, cycles, new findings, time since the last one), saying so when nothing new was found; and the soak phase: after 10 rounds in a row with no task changing state and nothing waiting for the Fixer, the same rounds go on (a new seed each) until the Fixer has work again. |
-| `src/testrunner/infrastructureFailure.ts` | `isInfrastructureFailure()`: exit code -1 (a spawn error or a timeout kill) or zero parsed cases means the target framework never actually ran its tests — nothing was learned about any test's flakiness, so this must never reach `classify()`'s round tally. `isTestNotFound()`: "No tests found" for a single test is about that test, not the infrastructure. |
-| **M3 — Fixer + Verifier** | |
-| `src/workspace/gitOps.ts` | Branch/commit/reset helpers: `nightshift/fix-<slug>`, abandon-and-recreate on a failed attempt, never touching Drop's main branch. |
-| `src/fixer/classFilePath.ts` | Resolves a test's class name to its source file by PSR-4, so the Verifier can diff the test without any extra stored state. |
-| `src/verifier/diffGuard.ts` | Plain-code cheat detection: rejects a "fix" that only deletes/skips the test, removes an assertion, or adds a `sleep()`/retry to mask flakiness instead of fixing it. |
-| `src/verifier/Verifier.ts` | The plain-code gate, never the agent's own say-so: the diff guard, then 50 isolated runs and 10 full-suite random-order runs. The target is judged on its own: it must pass in every full-suite run (`targetPassed=n/10`). Other tests' failures don't count when the test has a failure history in this run: a failure in the Hunter's tallies, any queue state past `candidate`, or `known_broken` (`ignoredFlaky`, recomputed at every run because the Hunter keeps finding tests). A failure of any other test is a regression, `new_failure_outside_history`, naming it. A run where the target errored or did not run is retried once with the same seed (`targetRuns=[error>passed]`); errored twice is `target_errored`. Every attempt that changed something leaves its diff in `runs/<run-id>/attempts/`. |
-| `src/fixer/FixerAgent.ts` | `RealFixerAgent` edits the worktree with `read_file`/`write_file` (sandboxed; refuses `.git/`, `vendor/`, `node_modules/`, any `.env*`) and `run_tests`; "done" is just the agent's turn ending — verification is entirely the Verifier's job. `FakeFixerAgent` is the `--fake-model` stand-in (edits nothing; the Verifier correctly rejects the unchanged file). |
-| `src/fixer/runFixer.ts` | Orchestrates one attempt: claim -> branch -> Fixer agent -> Verifier -> commit + `fixed` on pass, or abandon the branch and either retry (`confirmed_flaky`) or `needs_human` once `MAX_FIX_ATTEMPTS` (3) is reached. Every attempt starts at the pinned commit with a rebuilt `phpunit.nightshift.xml`. A test that cannot be found goes straight to `needs_human`. |
-| `src/fixer/fixLoop.ts`, `infrastructureGate.ts` | The Fixer worker's loop. In an outage (database, Redis or test binary unavailable) the task keeps its attempt and nothing is claimed until the services answer: `fixer_waiting_for_infrastructure`, at most once a minute, with backoff up to 60s. An infrastructure failure tied to one task (a timeout, or connection errors in its output while the services are up) uses its attempts. |
-| `src/fixer/regressionWatch.ts` | While the Fixer has nothing to fix, re-checks each `fixed` task every 30 minutes on its fix branch (20 isolated + 3 random-order full-suite runs). A fix that no longer holds is logged as `regression_detected` and moved to `needs_human`. |
-| **M4 — Supervisor** | |
-| `src/supervisor/RunStore.ts` | `runs/<run-id>/run.json`: `RUN_HOURS` is an allowance of *active* time. Active seconds are saved on every supervisor poll and on stop; `--resume` sets the deadline to now + the hours left, so time spent stopped is not charged. With none left, a resume stops at once with `deadline_reached`. |
-| `src/supervisor/spendLedger.ts` | A cross-process, append-only USD ledger (Hunter and Fixer are separate OS processes, so no in-memory counter can see both). Priced with Omega's own `priceTokensUsd` against its built-in table; an unpriced model contributes `$0` and is marked `priced: false`, never a guessed number. |
-| `src/supervisor/Supervisor.ts` | Spawns Hunter and Fixer as separate processes with distinct worker ids, restarts a crashed one with exponential backoff, logging `worker_crashed` (role, exit code, redacted last error) and `worker_restarted` (restart count, backoff) to `events.jsonl` and `runs/night-shift.log`; a role that crashes more than 5 times in 10 minutes fails the run (`run_failed`). Each run ends with `runs/<run-id>/morning-report.md` counting crashes and restarts per role, and stops everything — `SIGTERM` then `SIGKILL` after a grace period — once the run's deadline or spend cap is reached, with the reason logged and persisted. |
-| `src/cli/nightshift.ts`, `hunterWorker.ts`, `fixerWorker.ts` | The real entry points: create or resume the run, set up the worktrees, and run each role as its own `node` process. Before either worker starts, `nightshift.ts` runs each worktree's adapter `checkAvailable()` (e.g. `pest --version`) and aborts the whole run with one clear message if it fails, instead of a broken binary/cwd/PATH only surfacing as a hot-looping Hunter. |
-| `src/supervisor/workerGuard.ts` | Workers never outlive the supervisor: when its IPC channel closes or the worker gets another parent, the worker kills its running test process group, logs `worker_orphaned`, gives back a claimed task and exits. On a normal stop, a worker still busy after 4s does the same. |
-| `src/supervisor/runLock.ts` | Two pid files with the run id, pids and start times of a run's supervisor and workers. `.work/night-shift.lock` allows one run at a time, since all runs share the worktrees and test databases; `runs/<run-id>/run.lock` allows one session per run. A new run or `--resume` refuses, printing the holder's run id and pids, while any of them is alive; a lock left by a `kill -9` is ignored once they are gone. |
-| `src/supervisor/modelOutput.ts` | The reply cap and reasoning effort both agents send. A run that ends without a final answer (Omega's `OmegaFinalResponseRequiredError`, e.g. a reasoning model cut off at `length`) is a failed attempt, `model_no_final_response`: the Fixer's task uses the attempt and goes back to the queue, and the retry is told to answer concisely; the Hunter falls back to its keyword hypothesis. Neither crashes the worker. |
-| `src/supervisor/modelKey.ts` | A 401 or 403 from the model provider ends the whole run at once (`run_failed reason=model_key_rejected`, naming the env var, never the key) instead of restarting a worker. Fix the key, then `--resume`: the interrupted task keeps its attempt. |
-| `src/supervisor/workerHalt.ts` | `WORKER_HALTED_EXIT_CODE` + `WorkerHaltedError`: the one signal a worker process uses to tell the supervisor "I gave up on purpose, never restart me" — distinct from any other nonzero exit code, which is an ordinary crash and gets restarted with backoff. |
-| `src/cli/reconcile.ts` | The pull-the-plug drill's check: no task may reach a terminal state during the dead window between a kill and the next logged event, and every terminal state must be explained by a matching event — nothing silently appears. |
-| `scripts/pull-the-plug.sh` | Starts a run, waits, `kill -9`s every Night Shift process, resumes, reconciles, and prints `PASS`/`FAIL`. |
+| Always passed | Fine, ignored. |
+| Always failed | **Broken**: reported only, never "fixed". |
+| Passed sometimes and failed sometimes | **Suspected flaky**: checked again after resetting the database and Redis. |
+| Still both passes and fails after the reset | **Confirmed flaky**: goes into the queue. |
+| Only fails in some orders of the full suite | **Order-dependent**: a kind of flaky, also queued. |
+| Stops failing after the reset | **Unstable environment**: reported only. |
 
-## Why these choices
+5. For each newly confirmed test, the Hunter's AI reads the failure messages (and the test, if it
+   wants) and records a **hypothesis**: a category such as `time`, `order`, `race`, `randomness` or
+   `external_service`, plus notes. If the AI gives no answer, a simple keyword rule picks the
+   category instead.
 
-- **SQLite via `node:sqlite`, not `better-sqlite3`.** Node's built-in module needs no native build
-  step. Every claim/transition is one `UPDATE ... WHERE <state check>` inside `BEGIN IMMEDIATE`, so
-  SQLite's own file locking makes it atomic across processes. `busy_timeout` is set **before** the
-  one-time `journal_mode=WAL` switch, not after: two processes opening the same new file at once
-  can otherwise collide on that very first statement before any timeout exists to retry it (found
-  by the real multi-process integration test, not by inspection). The supervisor also pre-creates
-  the shared queue database once, before spawning either worker, so that one-time switch never
-  races across processes at all.
-- **Lease-based claims, not a `locked` boolean.** A lease with an expiry lets a crashed worker's
-  task become claimable again with no separate reconciliation step; the Fixer reclaims expired
-  leases before every claim attempt.
-- **Detached `git worktree`s pinned to one commit.** Two worktrees can both check out the same
-  commit detached, which is what lets Hunter and Fixer see identical code without fighting over a
-  branch pointer. `isolation.ts` is idempotent so `--resume` reuses an existing worktree.
-- **`phpunit.nightshift.xml`, generated per worktree.** Laravel's dotenv loading never overwrites a
-  value `phpunit.xml` already set via `<server>`. Drop's own `phpunit.xml` hardcodes `DB_DATABASE`
-  and `REDIS_DB`, so without stripping those two overrides, Hunter's and Fixer's worktrees would
-  silently share Drop's own single test database and Redis DB no matter what `.env.testing` said.
-- **The Verifier is plain code, never the agent's own say-so.** Diff guard first (instant, free),
-  then 50 isolated runs and 10 full-suite random-order runs, all required to pass.
-- **A cross-process spend ledger, not an in-process budget object.** Hunter and Fixer are separate
-  OS processes by design, so only a shared, append-only file both can write to gives the supervisor
-  one true total. It is a polling cap (checked between model calls, not blocking the call that
-  crosses it), documented as such rather than overclaimed as Omega's own pre-call hard budget.
-- **One JSONL line per event, not a database table, for the run log.** It stays readable (`tail
-  -f`) and durable even if the process is killed mid-write.
-- **Hunter/Fixer/Verifier depend on a narrow `run()`-shaped slice of the adapter, not the whole
-  `TestFrameworkAdapter`.** They claim, classify and verify tasks; they never detect a stack or
-  prepare a worktree (that happens once, earlier, via `setup()`). This also means every pre-adapter
-  test that constructs a bare `PestRunner` and passes it where a `runner:` was expected still
-  typechecks unchanged — `PestRunner` already satisfies `run()` structurally.
+When nothing new turns up for a while, the Hunter keeps going anyway (the **soak** phase): more
+random orders can still expose new flaky tests.
 
-## Environment variables
+### Step 2: the Fixer edits the code
 
-See `.env.example` for the core ones (`OMEGA_MODEL`, `TARGET_REPO_PATH`, `RUN_HOURS`, `MAX_USD`,
-the four isolation prefixes). Additional settings, all with safe defaults in `src/config/env.ts`:
+For each task in the queue, one at a time:
 
-| Variable | Default | Meaning |
+1. **Claim** the task with a time-limited lease, so a crashed Fixer's task becomes available again.
+2. **Start clean**: the copy is reset to the pinned commit.
+3. **Baseline** (once per run): before any edit, the full suite runs 3 times. Tests that fail in
+   all 3 are **known broken** in this environment and are not held against any fix.
+4. **New branch**: `nightshift/fix-<test-name>`.
+5. **The AI works.** It gets the test id, the Hunter's hypothesis and the measured flake rate, and
+   four tools: read a file, write a file, run tests, and read its task. Its rules: make the smallest
+   change that removes the cause; never delete or skip the test, remove an assertion, or add a
+   sleep or a retry. It may take up to 20 turns (`NIGHTSHIFT_MAX_TURNS`).
+6. **Save the diff** of whatever it changed to `runs/<run-id>/attempts/`, before anything is judged.
+7. **Verify** (next step). Even if the AI ends without a final answer, any edits it made are still
+   verified.
+
+### Step 3: the Verifier decides
+
+The Verifier is ordinary code. It accepts a fix only if **every** check passes, in this order:
+
+1. **Anti-cheat** (instant, no tests run): the target test must still exist, must not be newly
+   skipped (`->skip()`, `->todo()`, `markTestSkipped`...), must have at least as many assertions as
+   before, and must not gain a `sleep` or a `retry`.
+2. **50 isolated runs**: the target test alone must pass all 50.
+3. **10 full-suite runs** in random order. The target must pass in **every** one of them. Other
+   tests may fail without blaming the fix, but only if they already have a failure history in this
+   run (the Hunter saw them fail, they are in the queue, or they are known broken). A failure of a
+   test that has never failed before is treated as damage done by the fix.
+
+If the target **errored** (crashed before finishing) or did not run at all, that one run is
+repeated once before it counts. A plain failure is never repeated.
+
+### Step 4: what happens to the task
+
+| Result | What Night Shift does |
+| --- | --- |
+| Fix verified | Commits it on the fix branch. Task becomes **fixed**. |
+| Fix rejected, attempts left | Discards the edits and deletes the branch. Task goes back in the queue. |
+| Fix rejected, 3rd attempt | Task becomes **needs a human**, with the reason in its notes. |
+| AI gave no answer and made no edits | Counts as a failed attempt (`model_no_final_response`). If it ran out of output tokens, the next attempt is told to answer concisely. |
+| Database or Redis is down | The attempt is **not** counted. The Fixer waits and retries until the services answer. |
+
+Every 30 minutes, when the queue is empty, the Fixer also **re-checks one old fix** (20 isolated
+runs, 3 full-suite runs). A fix that no longer holds is marked as a regression and needs a human.
+
+### The task's life
+
+```
+candidate ──► confirmed_flaky ──► fixing ──► fixed
+    │               ▲                │
+    │               └── retry ◄──────┤
+    ├──► broken                      └──► needs_human
+    └──► unstable_environment
+```
+
+### Keeping the run alive
+
+- **Crashes.** If a worker crashes, the Supervisor restarts it after a growing pause. More than 5
+  crashes of one role within 10 minutes fails the run.
+- **Broken environment.** If the tests cannot even start (for example 3 database connection
+  failures in a row, or 5 other setup failures), the worker stops for good and the whole run fails
+  with that reason, instead of looping all night.
+- **Bad API key.** A 401 or 403 from the model provider stops the whole run at once, naming the
+  setting to fix. The key itself is never printed.
+- **Limits.** The run stops when its active hours or its money budget are used up.
+- **Killed outright.** Even after `kill -9`, nothing is lost: `--resume` continues the same run
+  with the time it had left, and a task that was in progress becomes available again.
+
+---
+
+## Reading the results
+
+Everything about a run is in `runs/<run-id>/`. You do not need to open most of these files.
+
+| File | What it is |
+| --- | --- |
+| `morning-report.md` | **Start here.** Stop reason, spend, crashes per worker, and counts of flaky, fixed, needs-a-human and broken tests. Written when the run stops. |
+| `attempts/*.diff` | One diff per Fixer attempt that changed something, kept even when the fix was rejected. |
+| `events.jsonl` | The full log: one JSON line per event, never rewritten. Useful for digging into one task. |
+| `run.json` | The run's record: model, budget, hours, deadline, status. |
+| `queue.sqlite` | The task queue with each test's state and notes. |
+| `hunter-tallies.sqlite` | The Hunter's pass and fail counts per test. |
+| `spend.jsonl` | One line per model call, with tokens and price. |
+
+One more file is shared by all runs: `runs/night-shift.log`. It is the short, human-friendly log:
+findings, task changes, crashes, and a **status line every 15 minutes**, which ends with the spend
+so far, for example `spent=$0.4200 of $5.00`. To follow a run live:
+
+```bash
+tail -f runs/night-shift.log
+```
+
+If the model has no known price (some OpenRouter models), the status line and the report say
+`spend unknown` instead of showing a misleading $0. In that case `MAX_USD` cannot stop the run, so
+rely on `RUN_HOURS`.
+
+### Reviewing a fix
+
+Fix branches live in **your project's repository** (worktrees share its branches). Nothing is
+merged for you.
+
+```bash
+cd /path/to/your-project
+git branch --list 'nightshift/fix-*'               # every fix from every run
+git log -p -1 nightshift/fix-<test-name>           # the fix and its diff
+```
+
+Read the diff like any pull request before you merge it. If the commit also contains files Night
+Shift generates for its own test runs (`phpunit.nightshift.xml`, `.env.testing`), leave those out.
+
+---
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `npm run nightshift:doctor` | Checks your setup, makes one tiny model call. Starts no run. |
+| `npm run nightshift` | Starts a new run. |
+| `npm run nightshift -- --fake-model` | Starts a run with no AI calls and no cost. |
+| `npm run nightshift -- --resume <run-id>` | Continues a stopped or crashed run with the time it had left. |
+| `npm run nightshift -- --resume <run-id> --override-model` | Continues it with the model, budget and hours now set in `.env` or the shell (see below). |
+| `npm run pull-the-plug -- [wait-seconds]` | A crash drill: starts a run, `kill -9`s every process, resumes, and prints `PASS` or `FAIL`. |
+| `npm run reconcile -- <run-id> <kill-time>` | The check the drill uses: no task may change state while no process was alive. |
+
+To stop a run, press **Ctrl-C** (or send `SIGTERM`). The workers finish or give back their current
+task, the run is marked stopped, and the morning report is written.
+
+**About `--resume`.** A run remembers its model, fake-model mode, budget (`MAX_USD`) and hours
+(`RUN_HOURS`) in `run.json`, and `--resume` uses those. If your `.env`, shell or flags now say
+something different, `--resume` refuses and names the difference, so a run never switches model or
+budget by accident. Add `--override-model` to switch to the current values on purpose.
+
+---
+
+## Settings
+
+All settings live in `.env` (see `.env.example`) or in real environment variables. Only the first
+group is required.
+
+### Required
+
+| Setting | Example | Meaning |
 | --- | --- | --- |
-| `TARGET_APP_SUBDIR` | `backend` | Subdirectory of the target repo holding `composer.json`/`phpunit.xml`/`tests`. A property of the target repo, not of Night Shift's own behavior, so it is named `TARGET_*` like `TARGET_REPO_PATH` rather than `NIGHTSHIFT_*`. Git worktrees are still created at the target repo's own root; only `appPath` (worktree root + this subdir) is where the test runner's cwd, the vendor/ symlink, and `.env.testing` all live. |
-| `NIGHTSHIFT_DB_HOST` / `NIGHTSHIFT_DB_PORT` | `127.0.0.1` / `3306` | Where Night Shift's own test runs reach the target's MySQL, from outside its Docker network. |
-| `NIGHTSHIFT_REDIS_HOST` / `NIGHTSHIFT_REDIS_PORT` | `127.0.0.1` / `6379` | Same, for Redis. |
-| `NIGHTSHIFT_RUNS_ROOT` | `runs` | Directory holding `runs/<run-id>/`. |
-| `NIGHTSHIFT_WORK_ROOT` | `.work` | Directory holding `.work/hunter` and `.work/fixer`. |
-| `NIGHTSHIFT_QUEUE_DB_PATH` | `.omega-state/nightshift.sqlite` | Unused since M4 (the queue lives under `runs/<run-id>/queue.sqlite`, shared per run); kept for forward compatibility. |
-| `NIGHTSHIFT_MAX_OUTPUT_TOKENS` | `16384` | Tokens per model reply, thinking included (1 to 32768), lowered to the model's own limit when Omega knows it. Without it, Omega's spend budget allows 1,024, which a reasoning model can spend entirely on thinking (an empty reply ending in `length`). 16384 fits `openai:gpt-4o-mini`; use 32768 for a reasoning model that allows it. |
-| `NIGHTSHIFT_REASONING_EFFORT` | unset | `none`, `minimal`, `low`, `medium`, `high` or `xhigh`, sent to reasoning models (OpenRouter: `reasoning.effort`). Unset: the provider's default. Leave it unset for models that do not reason: they reject it. |
-| `NIGHTSHIFT_MAX_TURNS` | `20` | Model turns per agent run (1 to 100) before Omega forces a final answer. Omega's own default is 8, which cut Fixer runs off mid-fix. |
-| `NIGHTSHIFT_FAKE_MODEL` | unset | `1` makes every agent decision stubbed (`FakeHunterAgent`/`FakeFixerAgent`), with no model call and no spend. Same effect as the `--fake-model` CLI flag. |
-| `TARGET_ADAPTER` | `auto` | `pest`, `pytest`, or `generic`; `auto` detects Pest/PHPUnit, then pytest, then (only if `TARGET_TEST_COMMAND` is set) the generic command adapter, else a named config error rather than a silent guess. |
-| `TARGET_TEST_COMMAND` | unset | Required for `TARGET_ADAPTER=generic`: a shell command template. `{filter}` and `{seed}` are substituted (blank when not given); run through a shell, so flags/pipes/env references work as written. |
-| `TARGET_JUNIT_PATH` | `{junitPath}` | Where that command writes JUnit XML. The default is a fresh temp path substituted into both templates; set this instead if the command always writes to a fixed location of its own. |
+| `TARGET_REPO_PATH` | `/home/me/my-app` | Absolute path to your project's git checkout. |
+| `TARGET_APP_SUBDIR` | `backend` | Folder inside it with `composer.json` and `phpunit.xml`. Default `backend`. |
+| `NIGHTSHIFT_DB_HOST`, `NIGHTSHIFT_DB_PORT` | `127.0.0.1`, `3306` | Where Night Shift reaches MySQL. |
+| `NIGHTSHIFT_DB_USERNAME`, `NIGHTSHIFT_DB_PASSWORD` | `nightshift` | The MySQL user from step 3 of the quick start. |
+| `NIGHTSHIFT_REDIS_HOST`, `NIGHTSHIFT_REDIS_PORT` | `127.0.0.1`, `6379` | Where Night Shift reaches Redis. |
+| `OMEGA_MODEL` | `openai:gpt-4o-mini` | `provider:model`. Not needed with `--fake-model`. |
+| `<PROVIDER>_API_KEY` | `OPENAI_API_KEY` | The key for that provider. Never put a key in `OMEGA_MODEL`. |
+
+### Time and money
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `RUN_HOURS` | `6` | Active hours for the whole run. Time while stopped does not count. |
+| `MAX_USD` | `5` | Money budget for the whole run, across both agents. |
+| `NIGHTSHIFT_MAX_TOKENS_PER_TASK` | `200000` | Token cap for one agent task. |
+| `NIGHTSHIFT_FAKE_MODEL` | unset | `1` means no model calls and no spend, like `--fake-model`. |
+
+### The AI model
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `NIGHTSHIFT_MAX_OUTPUT_TOKENS` | `16384` | Tokens per model reply, thinking included (1 to 32768). Use `32768` for a reasoning model that allows it; `16384` is the most `gpt-4o-mini` accepts. |
+| `NIGHTSHIFT_REASONING_EFFORT` | unset | `none`, `minimal`, `low`, `medium`, `high` or `xhigh`. Only for models that reason (for example Qwen on OpenRouter); other models reject it. `low` keeps a reasoning model from thinking until it runs out of tokens. |
+| `NIGHTSHIFT_MAX_TURNS` | `20` | How many back-and-forth steps an agent may take on one task (1 to 100). |
+
+### Protection
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `PROTECTED_REPO_PATHS` | unset | Comma-separated absolute paths Night Shift must never run against or write to. It refuses to start if the target, the work folder or the runs folder is inside one. |
+| `TARGET_CLONE_PATHS` | unset | Comma-separated paths (relative to your project) that tests need but git does not track, such as `backend/public/build`. Copied into each worktree, never linked. |
+
+### Test runner
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `TARGET_ADAPTER` | `auto` | `pest`, `pytest` or `generic`. `auto` looks for Pest/PHPUnit, then pytest, then a generic command if one is set. |
+| `TARGET_TEST_COMMAND` | unset | For `generic` only: your test command, with `{filter}`, `{seed}` and `{junitPath}` filled in for each run. It must write JUnit XML. |
+| `TARGET_JUNIT_PATH` | a temp file | For `generic` only: where that command writes its JUnit XML, if it always uses a fixed path. |
+
+### Rarely changed
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `NIGHTSHIFT_DB_PREFIX` | `nightshift_test_` | Test database names are this plus the role (`hunter`, `fixer`). |
+| `NIGHTSHIFT_CACHE_PREFIX`, `NIGHTSHIFT_REDIS_PREFIX`, `NIGHTSHIFT_QUEUE_PREFIX` | `nightshift_cache_`, `nightshift:`, `nightshift_queue_` | The same for cache, Redis keys and queues. |
+| `NIGHTSHIFT_WORK_ROOT` | `.work` | Where the two worktrees go. |
+| `NIGHTSHIFT_RUNS_ROOT` | `runs` | Where run folders go. |
+
+Relative paths are taken from the Night Shift folder, never from where you run the command.
+
+---
 
 ## Safety
 
-- Never modifies Drop's main branch, its working tree outside `.work/`, or its `.env`.
-- Every git operation Night Shift runs against Drop is scoped to one pinned commit's worktree, or
-  the Fixer's own `nightshift/fix-<slug>` branch inside it.
-- The agents' file tools follow symlinks and refuse anything outside their own worktree, in the target
-  checkout or in `PROTECTED_REPO_PATHS`. `write_file` (Fixer only) also refuses `.git`, `vendor/`,
-  `node_modules/`, `.env*` and `phpunit.nightshift.xml`. Each refusal is logged as `tool_denied`.
-- Every git call and spawned process must start inside `.work`. On the target repo itself only
-  `git rev-parse`, `ls-files` and `worktree` are allowed. The tests it runs are ordinary programs, though:
-  this is not an OS sandbox around them.
-- No secrets are committed; `.env` is git-ignored, and a test fails if `.env.example` ever contains
-  something that looks like a real key.
+- Your project's main checkout, branches and `.env` are never changed. Only the worktrees under
+  `.work/` are edited, and only the Fixer's own `nightshift/fix-*` branches get commits.
+- The agents' file tools only reach files inside their own worktree. Paths outside it, `..` tricks,
+  symlinks pointing out, your project's checkout and `PROTECTED_REPO_PATHS` are all refused. The
+  Fixer may also never write `.git`, `vendor/`, `node_modules/`, `.env*` or
+  `phpunit.nightshift.xml`. Every refusal is logged as `tool_denied`.
+- Every git command and every process Night Shift starts must run inside `.work/`. On your project's
+  repository itself only three read-style git commands are allowed (`rev-parse`, `ls-files`,
+  `worktree`).
+- Night Shift only ever uses its own test databases and Redis prefixes, through its own MySQL user.
+- API keys are never written to `run.json`, logs or reports, and are removed from error messages.
+  A test fails if `.env.example` ever contains something that looks like a real key.
+- One honest limit: the tests Night Shift runs are ordinary programs. Night Shift is not an
+  operating-system sandbox around them, so only point it at a project whose tests you trust.
+
+---
+
+## Troubleshooting
+
+| You see | What to do |
+| --- | --- |
+| A `FAIL` line from the doctor | Follow the hint printed under it, then run the doctor again. |
+| A new run or `--resume` is refused because another run is alive | Only one run at a time. Wait for it, stop it with Ctrl-C, or `--resume` that run instead. |
+| `--resume ... the current settings differ` | Your `.env` changed since the run started. Undo the change, or add `--override-model` to switch on purpose. |
+| `run_failed reason=model_key_rejected` | The provider refused the key named in the message. Fix it, then `--resume`. The task in progress keeps its attempt. |
+| `worker_halted ... database connectivity` | MySQL refused Night Shift (wrong password, missing grant, not running). Run the doctor, fix it, then `--resume`. |
+| `Startup smoke test failed` | Your project's test runner does not start in the worktree. Check `TARGET_APP_SUBDIR` and that `composer install` works there. |
+| Many `model_no_final_response` events | The model stopped without answering. Raise `NIGHTSHIFT_MAX_OUTPUT_TOKENS` and, for a reasoning model, set `NIGHTSHIFT_REASONING_EFFORT=low`. |
+| `spend unknown` | Your model has no known price, so the budget cannot be tracked. Use `RUN_HOURS` to limit the run. |
+| Nothing found after hours | Your suite may simply have no flaky tests. The status line still shows how many rounds and seeds were tried. |
+
+---
+
+## Working on Night Shift itself
+
+```bash
+npm run typecheck     # TypeScript, no output files
+npm test              # all tests, with coverage in coverage/
+npm run lint
+```
+
+The tests use temporary folders, fake test runners and a scripted model. They need no MySQL, no
+Redis, no network and no API key.
+
+### Where things are
+
+| Folder | What lives there |
+| --- | --- |
+| `src/cli/` | Entry points: `nightshift.ts` (the supervisor), `hunterWorker.ts`, `fixerWorker.ts`, `doctor.ts`, `reconcile.ts`. |
+| `src/supervisor/` | Starting, watching and restarting workers; run records, locks, spend, model settings. |
+| `src/hunter/` | The hunt loop, the flaky/broken rule (`classify.ts`), pass/fail tallies, the Hunter's AI. |
+| `src/fixer/` | The fix loop, one fix attempt (`runFixer.ts`), outage handling, re-checks of old fixes, the Fixer's AI. |
+| `src/verifier/` | The Verifier, the anti-cheat check (`diffGuard.ts`), the known-broken baseline, the ignore list. |
+| `src/queue/` | The task queue: the only code that writes task states. |
+| `src/adapters/` | One adapter per test framework: Pest, pytest, generic command. |
+| `src/workspace/` | Worktrees, git helpers, per-role isolation, the rule that every process runs inside `.work/`. |
+| `src/tools/` | The tools the agents can call, with their path checks. |
+| `src/events/` | The event log, the human log, and the morning report's input. |
+| `src/report/` | The morning report. |
+| `php/` | Small PHP helpers for the MySQL check and per-role database setup. |
+| `scripts/pull-the-plug.sh` | The crash drill. |
+
+---
+
+## Limitations
+
+- **Laravel first.** Finding a test's source file assumes PHP's PSR-4 layout (`Tests\` maps to
+  `tests/`). With the pytest or generic adapter the Hunter works fully, but the Fixer reports
+  `no_source_file` instead of editing.
+- **The anti-cheat check reads text, not code.** It finds a Pest test by its name. A fix that
+  renames or heavily restructures the test cannot be compared, and the report says
+  `guard=not_checked`. The 60 test runs are still required.
+- **A brand-new flaky test can block a fix once.** If another test fails for the very first time
+  during a fix's full-suite runs, that run is counted against the fix.
+- **The budget is checked between calls,** so the last call can go slightly over `MAX_USD`.
+- **Not a sandbox.** See [Safety](#safety).
