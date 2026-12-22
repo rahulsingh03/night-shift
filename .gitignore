@@ -10,3 +10,4 @@ runs/
 *.sqlite-wal
 *.sqlite-shm
 .DS_Store
+.omega/
