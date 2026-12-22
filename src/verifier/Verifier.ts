@@ -191,7 +191,7 @@ export class Verifier {
           isolatedPasses,
           fullSuiteRuns: i + 1,
           fullSuitePasses,
-          knownBrokenExcluded: [...knownBrokenExcluded].sort(),
+          knownBrokenExcluded: [...knownBrokenExcluded].sort((a, b) => a.localeCompare(b)),
         };
       }
     }
@@ -202,7 +202,7 @@ export class Verifier {
       isolatedPasses,
       fullSuiteRuns: fullSuiteTarget,
       fullSuitePasses,
-      knownBrokenExcluded: [...knownBrokenExcluded].sort(),
+      knownBrokenExcluded: [...knownBrokenExcluded].sort((a, b) => a.localeCompare(b)),
     };
   }
 }

@@ -86,7 +86,7 @@ export async function ensureSuiteBaseline(options: BaselineOptions): Promise<Bas
   const baseline: SuiteBaseline = {
     baseCommit: options.baseCommit,
     seeds,
-    knownBroken: alwaysFailing.sort(),
+    knownBroken: alwaysFailing.sort((a, b) => a.localeCompare(b)),
     createdAt: (options.clock ?? (() => new Date()))().toISOString(),
   };
   if (options.cachePath) {
