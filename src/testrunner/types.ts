@@ -33,4 +33,6 @@ export interface RunTestsOptions {
   /** Run only this one test (PHPUnit --filter syntax: a test name or Class::method). */
   readonly filter?: string;
   readonly timeoutMs?: number;
+  /** The complete child env for this run (the role's isolation values over the inherited env); see workspace/roleEnv.ts. */
+  readonly env?: Readonly<Record<string, string>>;
 }

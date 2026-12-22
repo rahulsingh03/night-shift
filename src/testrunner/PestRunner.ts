@@ -7,6 +7,8 @@ import { spawnWithTimeout } from "./spawnWithTimeout.js";
 import type { RunTestsOptions, TestRunResult } from "./types.js";
 
 const DEFAULT_TIMEOUT_MS = 5 * 60_000;
+/** Written next to phpunit.xml in every worktree's appPath by workspace/phpunitConfig.ts. */
+export const NIGHTSHIFT_PHPUNIT_CONFIG = "phpunit.nightshift.xml";
 /** Generous but bounded: a startup smoke test must never hang the whole run waiting on a broken binary. */
 const SMOKE_TEST_TIMEOUT_MS = 15_000;
 
@@ -38,6 +40,7 @@ export class PestRunner {
       const { exitCode, timedOut, output, stderr } = await spawnWithTimeout(binary, args, {
         cwd: options.cwd,
         timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+        ...(options.env ? { env: options.env } : {}),
       });
       const cases = this.readCases(junitPath);
       return {
@@ -76,7 +79,10 @@ export class PestRunner {
   }
 
   private buildArgs(options: RunTestsOptions, junitPath: string): string[] {
-    const args = ["--colors=never", "--log-junit", junitPath];
+    // Always the generated per-worktree config: the target's own phpunit.xml pins DB_DATABASE and
+    // REDIS_DB via <server>, which beat any env var, so running without this would put every role
+    // on the target's single shared test database.
+    const args = ["--colors=never", `--configuration=${join(options.cwd, NIGHTSHIFT_PHPUNIT_CONFIG)}`, "--log-junit", junitPath];
     if (options.randomOrderSeed !== undefined) {
       args.push("--order-by=random", `--random-order-seed=${options.randomOrderSeed}`);
     }

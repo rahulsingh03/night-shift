@@ -16,6 +16,8 @@ export interface RunTestsToolOptions {
   readonly cwd: string;
   readonly pestBinary?: string;
   readonly timeoutMs?: number;
+  /** The role's complete test-runner child env (workspace/roleEnv.ts); contains secrets, never returned to the model. */
+  readonly env?: Readonly<Record<string, string>>;
 }
 
 /**
@@ -42,6 +44,7 @@ export function createRunTestsTool(options: RunTestsToolOptions) {
         ...(seed !== undefined ? { randomOrderSeed: seed } : {}),
         ...(filter ? { filter } : {}),
         ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+        ...(options.env ? { env: options.env } : {}),
       });
       const failing = result.cases.filter((testCase) => testCase.status === "failed" || testCase.status === "error");
       return {

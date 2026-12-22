@@ -1,5 +1,7 @@
 import type { CheatPatterns, TestRunner } from "../adapters/types.js";
+import { infrastructureFailureKind, type InfrastructureFailureKind } from "../testrunner/infrastructureFailure.js";
 import { testId as buildTestId } from "../testrunner/junit.js";
+import type { TestRunResult } from "../testrunner/types.js";
 import type { DiffGuardRejection } from "./diffGuard.js";
 import { checkDiffGuard } from "./diffGuard.js";
 
@@ -7,7 +9,9 @@ export type VerifierFailureReason =
   | DiffGuardRejection
   | "isolated_run_failed"
   | "full_suite_run_failed"
-  | "test_not_found";
+  | "test_not_found"
+  /** A run never really ran the tests (DB/driver connectivity, spawn error, no cases): says nothing about the fix. */
+  | "infrastructure_failure";
 
 export interface VerifierResult {
   readonly ok: boolean;
@@ -17,6 +21,8 @@ export interface VerifierResult {
   readonly isolatedPasses: number;
   readonly fullSuiteRuns: number;
   readonly fullSuitePasses: number;
+  /** Set only when reason is "infrastructure_failure". */
+  readonly infrastructureKind?: InfrastructureFailureKind;
 }
 
 export interface VerifierOptions {
@@ -31,6 +37,22 @@ export interface VerifierOptions {
   readonly fullSuiteSeedBase?: number;
   /** The adapter's cheat-detection syntax for the diff guard; omit to keep Pest's own default. */
   readonly cheatPatterns?: CheatPatterns;
+  /** The Fixer role's complete test-runner child env (workspace/roleEnv.ts); contains secrets, never logged. */
+  readonly env?: Readonly<Record<string, string>>;
+}
+
+function infrastructureResult(
+  result: TestRunResult,
+  kind: InfrastructureFailureKind,
+  counts: Pick<VerifierResult, "isolatedRuns" | "isolatedPasses" | "fullSuiteRuns" | "fullSuitePasses">
+): VerifierResult {
+  return {
+    ok: false,
+    reason: "infrastructure_failure",
+    infrastructureKind: kind,
+    detail: `${kind} failure: exit=${result.exitCode} cases=${result.cases.length} stderrTail=${JSON.stringify(result.stderr.split("\n").slice(-5).join("\n"))}`,
+    ...counts,
+  };
 }
 
 const DEFAULT_ISOLATED_RUNS = 50;
@@ -72,7 +94,12 @@ export class Verifier {
         cwd: this.options.cwd,
         filter,
         ...(this.options.timeoutMs !== undefined ? { timeoutMs: this.options.timeoutMs } : {}),
+        ...(this.options.env ? { env: this.options.env } : {}),
       });
+      const isolatedInfraKind = infrastructureFailureKind(result);
+      if (isolatedInfraKind) {
+        return infrastructureResult(result, isolatedInfraKind, { isolatedRuns: i + 1, isolatedPasses, fullSuiteRuns: 0, fullSuitePasses: 0 });
+      }
       const matching = result.cases.find((testCase) => buildTestId(testCase) === testIdValue);
       if (!matching) {
         return {
@@ -108,7 +135,17 @@ export class Verifier {
         cwd: this.options.cwd,
         randomOrderSeed: seedBase + i,
         ...(this.options.timeoutMs !== undefined ? { timeoutMs: this.options.timeoutMs } : {}),
+        ...(this.options.env ? { env: this.options.env } : {}),
       });
+      const fullSuiteInfraKind = infrastructureFailureKind(result);
+      if (fullSuiteInfraKind) {
+        return infrastructureResult(result, fullSuiteInfraKind, {
+          isolatedRuns: isolatedTarget,
+          isolatedPasses,
+          fullSuiteRuns: i + 1,
+          fullSuitePasses,
+        });
+      }
       if (result.exitCode === 0) {
         fullSuitePasses += 1;
       } else {

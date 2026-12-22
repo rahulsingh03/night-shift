@@ -226,13 +226,49 @@ describe("workspace isolation", () => {
       expect(contents).toContain("DB_HOST=127.0.0.1");
       expect(contents).toContain(`REDIS_DB=${handle.env.redisDb}`);
       expect(contents).toContain(`CACHE_PREFIX=${handle.env.cachePrefix}`);
-      expect(contents).toContain(`QUEUE_CONNECTION=${handle.env.queueName}`);
+      expect(contents).toContain(`REDIS_PREFIX=${handle.env.redisKeyPrefix}`);
+      expect(contents).toContain(`REDIS_QUEUE=${handle.env.queueName}`);
     }
 
     const [hunter, fixer] = handles;
     const hunterEnvFile = readFileSync(join(hunter!.appPath, ".env.testing"), "utf8");
     const fixerEnvFile = readFileSync(join(fixer!.appPath, ".env.testing"), "utf8");
     expect(hunterEnvFile).not.toBe(fixerEnvFile);
+  });
+
+  it(".env.testing overrides only isolation values: never DB_CONNECTION, CACHE_STORE or QUEUE_CONNECTION", () => {
+    const handles = setupIsolatedWorkspaces(options);
+    for (const handle of handles) {
+      const contents = readFileSync(join(handle.appPath, ".env.testing"), "utf8");
+      // the fixture's own .env has DB_CONNECTION=mysql; it must not be copied forward
+      expect(contents).not.toMatch(/^DB_CONNECTION=/m);
+      expect(contents).not.toMatch(/^CACHE_STORE=/m);
+      expect(contents).not.toMatch(/^QUEUE_CONNECTION=/m);
+    }
+  });
+
+  it("keeps operator-added DB_USERNAME/DB_PASSWORD lines in .env.testing when it is regenerated", () => {
+    const [hunter] = setupIsolatedWorkspaces(options);
+    const envPath = join(hunter!.appPath, ".env.testing");
+    const fakeCredential = ["not", "a", "real", "value"].join("-");
+    writeFileSync(envPath, `${readFileSync(envPath, "utf8")}DB_USERNAME=nightshift\nDB_PASSWORD=${fakeCredential}\n`, "utf8");
+
+    writeEnvTesting(hunter!.appPath, hunter!.env, { ...options, dbPort: 3307 }); // forces a rewrite
+
+    const contents = readFileSync(envPath, "utf8");
+    expect(contents).toContain("DB_PORT=3307");
+    expect(contents).toContain("DB_USERNAME=nightshift");
+    expect(contents).toContain(`DB_PASSWORD=${fakeCredential}`);
+  });
+
+  it("guard: no generated config (phpunit.nightshift.xml, .env.testing) ever contains the target's drop_testing database", () => {
+    // the fixture's own phpunit.xml pins DB_DATABASE=drop_testing, exactly like drop2's
+    expect(readFileSync(join(targetRepoPath, APP_SUBDIR, "phpunit.xml"), "utf8")).toContain("drop_testing");
+    const handles = setupIsolatedWorkspaces(options);
+    for (const handle of handles) {
+      expect(readFileSync(handle.phpunitConfigPath!, "utf8")).not.toContain("drop_testing");
+      expect(readFileSync(join(handle.appPath, ".env.testing"), "utf8")).not.toContain("drop_testing");
+    }
   });
 
   it("gives each worktree its own real vendor/ (never a symlink back into the target repo)", () => {

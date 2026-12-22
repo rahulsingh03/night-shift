@@ -72,6 +72,7 @@ export class GenericCommandAdapter implements TestFrameworkAdapter {
         cwd: options.cwd,
         timeoutMs: options.timeoutMs ?? this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
         shell: true,
+        ...(options.env ? { env: options.env } : {}),
       });
       const cases = readCases(junitPath);
       return {

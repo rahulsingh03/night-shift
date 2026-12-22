@@ -11,6 +11,7 @@ import type { TestFrameworkAdapter } from "../adapters/types.js";
 import { SpendLedger } from "./spendLedger.js";
 import { runPathsFor, type RunPaths } from "./paths.js";
 import { worktreeEnv } from "../workspace/isolation.js";
+import { buildRoleChildEnv } from "../workspace/roleEnv.js";
 
 /**
  * Builds the one TestFrameworkAdapter a run's Hunter and Fixer share, from TARGET_ADAPTER (default
@@ -56,12 +57,14 @@ export function buildHunterResources(config: NightShiftConfig, runId: string): H
   const events = EventLog.forRun(runId, "hunter", { runsRoot: config.runsRoot });
   const spendLedger = new SpendLedger(paths.spendLedgerPath);
   const runner = selectConfiguredAdapter(config);
+  const childEnv = buildRoleChildEnv("hunter", config);
 
   const agent = config.fakeModel
     ? new FakeHunterAgent()
     : new RealHunterAgent({
         model: config.omegaModel as string, // loadConfig guarantees this is set unless fakeModel
         appPath: paths.hunterAppPath,
+        childEnv,
         store: queue,
         spendLedger,
         workerId: "hunter",
@@ -76,6 +79,7 @@ export function buildHunterResources(config: NightShiftConfig, runId: string): H
     agent,
     events,
     configuredDbName: worktreeEnv("hunter", config).dbDatabase,
+    childEnv,
   };
 
   return {
@@ -100,12 +104,14 @@ export function buildFixerResources(config: NightShiftConfig, runId: string, bas
   const events = EventLog.forRun(runId, "fixer", { runsRoot: config.runsRoot });
   const spendLedger = new SpendLedger(paths.spendLedgerPath);
   const runner = selectConfiguredAdapter(config);
+  const childEnv = buildRoleChildEnv("fixer", config);
 
   const agent = config.fakeModel
     ? new FakeFixerAgent()
     : new RealFixerAgent({
         model: config.omegaModel as string,
         appPath: paths.fixerAppPath,
+        childEnv,
         store: queue,
         spendLedger,
         workerId,
@@ -124,6 +130,7 @@ export function buildFixerResources(config: NightShiftConfig, runId: string, bas
     workerId,
     leaseMs: DEFAULT_LEASE_MS,
     cheatPatterns: runner.cheatPatterns(),
+    childEnv,
   };
 
   return {

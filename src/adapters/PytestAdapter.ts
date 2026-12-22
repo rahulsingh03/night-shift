@@ -118,6 +118,7 @@ export class PytestAdapter implements TestFrameworkAdapter {
       const { exitCode, timedOut, output, stderr } = await spawnWithTimeout(binary, args, {
         cwd: options.cwd,
         timeoutMs: options.timeoutMs ?? this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+        ...(options.env ? { env: options.env } : {}),
       });
       const cases = readCases(junitPath);
       return {

@@ -74,6 +74,8 @@ export interface RealHunterAgentOptions {
   readonly workerId?: string;
   /** Per-task token cap, enforced before each model call; defaults to a generous ceiling if unset. */
   readonly maxTokensPerTask?: number;
+  /** The Hunter role's test-runner child env, handed to run_tests (never shown to the model). */
+  readonly childEnv?: Readonly<Record<string, string>>;
 }
 
 const DEFAULT_MAX_TOKENS_PER_TASK = 200_000;
@@ -94,7 +96,10 @@ export class RealHunterAgent implements HunterAgent {
 
   async hypothesize(input: HypothesisInput): Promise<Hypothesis> {
     const readFile = createReadFileTool(this.options.appPath);
-    const runTests = createRunTestsTool({ cwd: this.options.appPath });
+    const runTests = createRunTestsTool({
+      cwd: this.options.appPath,
+      ...(this.options.childEnv ? { env: this.options.childEnv } : {}),
+    });
     const recordHypothesis = createRecordHypothesisTool(this.options.store);
 
     const instructions = [

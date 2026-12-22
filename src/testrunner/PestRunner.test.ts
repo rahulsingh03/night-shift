@@ -149,6 +149,48 @@ describe("PestRunner", () => {
     expect(result.output).toContain("truncated");
   });
 
+  it("always passes --configuration=<cwd>/phpunit.nightshift.xml, never the target's own phpunit.xml", async () => {
+    process.env.NIGHTSHIFT_TEST_JUNIT = PASSING_JUNIT;
+    process.env.NIGHTSHIFT_TEST_BEHAVIOR = "exit0";
+    const runner = new PestRunner({ pestBinary: binaryPath });
+
+    const result = await runner.run({ cwd: dir, timeoutMs: 5_000 });
+
+    expect(result.output).toContain(`--configuration=${join(dir, "phpunit.nightshift.xml")}`);
+    expect(runner.describeCommand({ cwd: dir })).toContain("--configuration=");
+  });
+
+  it("spawns with exactly the given child env and redacts DB_PASSWORD from captured output", async () => {
+    const fakeCredential = ["not", "a", "real", "value"].join("-");
+    const envDump = join(dir, "env-pest.mjs");
+    writeFileSync(
+      envDump,
+      [
+        "#!/usr/bin/env node",
+        'console.log("DB=" + process.env.DB_DATABASE + " PW=" + process.env.DB_PASSWORD + " STRAY=" + process.env.NIGHTSHIFT_TEST_BEHAVIOR);',
+        'console.error("Access denied for password " + process.env.DB_PASSWORD);',
+        "process.exit(1);",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+    chmodSync(envDump, 0o755);
+    process.env.NIGHTSHIFT_TEST_BEHAVIOR = "inherited-only";
+    const runner = new PestRunner({ pestBinary: envDump });
+
+    const result = await runner.run({
+      cwd: dir,
+      timeoutMs: 5_000,
+      env: { PATH: process.env.PATH ?? "", DB_DATABASE: "nightshift_test_hunter", DB_PASSWORD: fakeCredential },
+    });
+
+    expect(result.output).toContain("DB=nightshift_test_hunter");
+    expect(result.output).toContain("STRAY=undefined"); // the child env replaces, not merges with, process.env
+    expect(result.output).not.toContain(fakeCredential);
+    expect(result.stderr).not.toContain(fakeCredential);
+    expect(result.output).toContain("[redacted]");
+  });
+
   it("defaults to <cwd>/vendor/bin/pest when no pestBinary is given", async () => {
     const runner = new PestRunner();
     const result = await runner.run({ cwd: dir, timeoutMs: 2_000 });

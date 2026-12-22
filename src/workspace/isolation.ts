@@ -343,11 +343,13 @@ export function worktreeEnv(
   };
 }
 
+/** Credential keys an operator may add to a worktree's .env.testing; kept across regeneration. */
+const PRESERVED_OPERATOR_KEYS = ["DB_USERNAME", "DB_PASSWORD"] as const;
+
 /** Config keys copied verbatim from the target's own .env so the app still boots (e.g. APP_KEY). */
 const PASSTHROUGH_ENV_KEYS = [
   "APP_KEY",
   "APP_NAME",
-  "DB_CONNECTION",
   "REDIS_CLIENT",
   "REDIS_PASSWORD",
   "SESSION_DRIVER",
@@ -361,10 +363,16 @@ const PASSTHROUGH_ENV_KEYS = [
  * every value the app needs to boot (APP_KEY first) must be copied forward from the target's real
  * .env, then overridden with this worktree's isolated database/cache/redis/queue names and with
  * host:port values that resolve from outside the target's own Docker network.
+ *
+ * Only isolation values are overridden: DB_CONNECTION, CACHE_STORE and QUEUE_CONNECTION are never
+ * written, so the target's own phpunit.xml choices (mysql, array, sync for Drop) stay in force.
+ * DB_USERNAME / DB_PASSWORD lines an operator added to an existing .env.testing are carried over
+ * unchanged (Night Shift itself passes credentials only through the child env, never this file).
  */
 function buildEnvTestingContents(
   options: Pick<IsolationOptions, "targetRepoPath" | "appSubdir" | "dbHost" | "dbPort" | "redisHost" | "redisPort">,
-  env: WorktreeEnv
+  env: WorktreeEnv,
+  existingContents: string | null = null
 ): string {
   const sourceEnvPath = join(options.targetRepoPath, options.appSubdir, ".env");
   const sourceEnv = readDotenvFile(sourceEnvPath);
@@ -380,11 +388,17 @@ function buildEnvTestingContents(
     `REDIS_HOST=${options.redisHost}`,
     `REDIS_PORT=${options.redisPort}`,
     `REDIS_DB=${env.redisDb}`,
-    `CACHE_STORE=redis`,
+    `REDIS_PREFIX=${env.redisKeyPrefix}`,
     `CACHE_PREFIX=${env.cachePrefix}`,
-    `NIGHTSHIFT_REDIS_PREFIX=${env.redisKeyPrefix}`,
-    `QUEUE_CONNECTION=${env.queueName}`
+    `REDIS_QUEUE=${env.queueName}`,
+    `DB_QUEUE=${env.queueName}`
   );
+  if (existingContents !== null) {
+    for (const rawLine of existingContents.split(/\r?\n/)) {
+      const key = rawLine.split("=", 1)[0]?.trim() ?? "";
+      if ((PRESERVED_OPERATOR_KEYS as readonly string[]).includes(key)) lines.push(rawLine);
+    }
+  }
   return `${lines.join("\n")}\n`;
 }
 
@@ -400,9 +414,9 @@ export function writeEnvTesting(
   options: Pick<IsolationOptions, "targetRepoPath" | "appSubdir" | "dbHost" | "dbPort" | "redisHost" | "redisPort">
 ): string {
   mkdirSync(appPath, { recursive: true });
-  const contents = buildEnvTestingContents(options, env);
   const envPath = join(appPath, ".env.testing");
   const existing = existsSync(envPath) ? readFileSync(envPath, "utf8") : null;
+  const contents = buildEnvTestingContents(options, env, existing);
   if (existing !== contents) {
     writeFileSync(envPath, contents, "utf8");
   }

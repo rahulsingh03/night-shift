@@ -14,6 +14,26 @@ export interface SpawnWithTimeoutOptions {
   readonly timeoutMs: number;
   /** Run `command` through a shell (sh -c), so a user-supplied command template can use pipes/flags freely. */
   readonly shell?: boolean;
+  /**
+   * The child's complete environment (not merged with process.env here: the caller builds it, see
+   * workspace/roleEnv.ts). Values of keys that look secret (PASSWORD/SECRET/TOKEN) are redacted from
+   * the captured output and stderr, so a test framework echoing them can never leak one into an
+   * event or error message.
+   */
+  readonly env?: Readonly<Record<string, string>>;
+}
+
+const SECRET_KEY_PATTERN = /PASSWORD|SECRET|TOKEN/i;
+export const REDACTED = "[redacted]";
+
+/** Replaces every occurrence of a secret-looking env value in `text` with [redacted]. */
+export function redactSecrets(text: string, env: Readonly<Record<string, string>> | undefined): string {
+  if (!env) return text;
+  let result = text;
+  for (const [key, value] of Object.entries(env)) {
+    if (SECRET_KEY_PATTERN.test(key) && value.length > 0) result = result.split(value).join(REDACTED);
+  }
+  return result;
 }
 
 /**
@@ -38,7 +58,11 @@ export function spawnWithTimeout(command: string, args: readonly string[], optio
     let timedOut = false;
     let settled = false;
 
-    const child = spawn(command, args, { cwd: options.cwd, ...(options.shell ? { shell: true } : {}) });
+    const child = spawn(command, args, {
+      cwd: options.cwd,
+      ...(options.shell ? { shell: true } : {}),
+      ...(options.env ? { env: { ...options.env } } : {}),
+    });
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill("SIGKILL");
@@ -49,7 +73,7 @@ export function spawnWithTimeout(command: string, args: readonly string[], optio
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve(result);
+      resolve({ ...result, output: redactSecrets(result.output, options.env), stderr: redactSecrets(result.stderr, options.env) });
     };
 
     child.stdout?.on("data", (chunk: Buffer) => {

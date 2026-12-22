@@ -45,6 +45,8 @@ export interface HuntLoopOptions {
   readonly minCycleIntervalMs?: number;
   /** Consecutive infrastructure failures (never a real test round) before the worker halts. */
   readonly maxConsecutiveInfraFailures?: number;
+  /** Consecutive database/driver connectivity failures (Access denied, Connection refused, could not find driver) before the worker halts. */
+  readonly maxConsecutiveConnectivityFailures?: number;
   readonly baseBackoffMs?: number;
   readonly maxBackoffMs?: number;
   /** Injectable for tests, so backoff/the minimum interval can be asserted without real delay. */
@@ -54,6 +56,7 @@ export interface HuntLoopOptions {
 
 const DEFAULT_MIN_CYCLE_INTERVAL_MS = 1_000;
 const DEFAULT_MAX_CONSECUTIVE_INFRA_FAILURES = 5;
+export const DEFAULT_MAX_CONSECUTIVE_CONNECTIVITY_FAILURES = 3;
 const DEFAULT_BASE_BACKOFF_MS = 1_000;
 const DEFAULT_MAX_BACKOFF_MS = 30_000;
 
@@ -84,6 +87,8 @@ export async function runHuntLoop(
 ): Promise<number> {
   const minCycleIntervalMs = options.minCycleIntervalMs ?? DEFAULT_MIN_CYCLE_INTERVAL_MS;
   const maxConsecutiveInfraFailures = options.maxConsecutiveInfraFailures ?? DEFAULT_MAX_CONSECUTIVE_INFRA_FAILURES;
+  const maxConsecutiveConnectivityFailures =
+    options.maxConsecutiveConnectivityFailures ?? DEFAULT_MAX_CONSECUTIVE_CONNECTIVITY_FAILURES;
   const baseBackoffMs = options.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS;
   const maxBackoffMs = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
   const sleep = options.sleep ?? defaultSleep;
@@ -91,14 +96,22 @@ export async function runHuntLoop(
 
   let cycleNumber = startCycleNumber;
   let consecutiveInfraFailures = 0;
+  let consecutiveConnectivityFailures = 0;
   while (!shouldStop()) {
     const cycleStartedAt = clock();
     try {
       await runHuntCycle(ctx, { baseSeed, cycleNumber, ...(isolatedRerunsPerCycle !== undefined ? { isolatedRerunsPerCycle } : {}) });
       consecutiveInfraFailures = 0;
+      consecutiveConnectivityFailures = 0;
     } catch (error) {
       if (!(error instanceof InfrastructureFailureError)) throw error; // a real bug: never swallowed
       consecutiveInfraFailures += 1;
+      consecutiveConnectivityFailures = error.kind === "connectivity" ? consecutiveConnectivityFailures + 1 : 0;
+      if (consecutiveConnectivityFailures >= maxConsecutiveConnectivityFailures) {
+        const reason = `halted after ${consecutiveConnectivityFailures} consecutive database connectivity failures (Access denied / Connection refused / could not find driver): ${error.message}`;
+        ctx.events.write({ agent: "hunter", task: null, type: "worker_halted", detail: reason });
+        throw new WorkerHaltedError(reason);
+      }
       if (consecutiveInfraFailures >= maxConsecutiveInfraFailures) {
         const reason = `halted after ${consecutiveInfraFailures} consecutive infrastructure failures: ${error.message}`;
         ctx.events.write({ agent: "hunter", task: null, type: "worker_halted", detail: reason });

@@ -4,6 +4,7 @@ import type { CheatPatterns, TestRunner } from "../adapters/types.js";
 import type { EventLog } from "../events/EventLog.js";
 import type { QueueStore } from "../queue/QueueStore.js";
 import type { TaskRecord } from "../queue/types.js";
+import type { InfrastructureFailureKind } from "../testrunner/infrastructureFailure.js";
 import { Verifier } from "../verifier/Verifier.js";
 import { abandonFixAttempt, commitAll, createFixBranch } from "../workspace/gitOps.js";
 import { classToFilePath, DEFAULT_PSR4_MAPPINGS, type Psr4Mapping } from "./classFilePath.js";
@@ -30,14 +31,18 @@ export interface FixerContext {
   /** The adapter's own cheat-detection syntax for the Verifier's diff guard; defaults to Pest's. */
   readonly cheatPatterns?: CheatPatterns;
   readonly verifierOptions?: { readonly isolatedRuns?: number; readonly fullSuiteRuns?: number };
+  /** The Fixer role's complete test-runner child env (workspace/roleEnv.ts); contains secrets, never logged. */
+  readonly childEnv?: Readonly<Record<string, string>>;
 }
 
-export type FixOutcome = "fixed" | "needs_human" | "retrying" | "no_task" | "no_source_file";
+export type FixOutcome = "fixed" | "needs_human" | "retrying" | "no_task" | "no_source_file" | "infrastructure_failure";
 
 export interface FixAttemptResult {
   readonly outcome: FixOutcome;
   readonly testId?: string;
   readonly detail?: string;
+  /** Set when outcome is "infrastructure_failure": the worker counts "connectivity" toward its halt. */
+  readonly infrastructureKind?: InfrastructureFailureKind;
 }
 
 /**
@@ -88,6 +93,7 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
     ...(ctx.cheatPatterns ? { cheatPatterns: ctx.cheatPatterns } : {}),
     ...(ctx.verifierOptions?.isolatedRuns !== undefined ? { isolatedRuns: ctx.verifierOptions.isolatedRuns } : {}),
     ...(ctx.verifierOptions?.fullSuiteRuns !== undefined ? { fullSuiteRuns: ctx.verifierOptions.fullSuiteRuns } : {}),
+    ...(ctx.childEnv ? { env: ctx.childEnv } : {}),
   });
   const verdict = await verifier.verify(task.testId, beforeSource, afterSource);
 
@@ -104,6 +110,19 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
   }
 
   abandonFixAttempt(ctx.worktreePath, ctx.baseCommit, branch);
+  if (verdict.reason === "infrastructure_failure") {
+    // Not evidence about the fix: the tests never really ran. Back to the queue (never needs_human
+    // from this path); the worker counts consecutive connectivity failures and halts the role.
+    const infraDetail = verdict.detail ?? "infrastructure failure";
+    ctx.queue.returnToQueue(task.id, ctx.workerId, `infrastructure failure during verification: ${infraDetail}`);
+    ctx.events.write({ agent: "fixer", task: task.testId, type: "infrastructure_failure", detail: infraDetail });
+    return {
+      outcome: "infrastructure_failure",
+      testId: task.testId,
+      detail: infraDetail,
+      ...(verdict.infrastructureKind ? { infrastructureKind: verdict.infrastructureKind } : {}),
+    };
+  }
   const detail = verdict.reason ? `${verdict.reason}: ${verdict.detail ?? "no further detail"}` : verdict.detail;
   return finishAttempt(ctx, task, "verification_failed", detail);
 }

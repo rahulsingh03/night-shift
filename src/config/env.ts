@@ -56,6 +56,18 @@ export interface NightShiftConfig {
   /** Host Night Shift's own test runs use to reach the target's Redis. Unused by non-Laravel adapters. */
   readonly redisHost: string;
   readonly redisPort: number;
+  /**
+   * MySQL user for every Night Shift test run and the per-role database bootstrap
+   * (NIGHTSHIFT_DB_USERNAME); meant to be a user with grants only on nightshift_test_%. Passed to
+   * each worker's test runs as DB_USERNAME. Undefined means "not configured": the role's own
+   * .env.testing is the only source.
+   */
+  readonly dbUsername: string | undefined;
+  /**
+   * NIGHTSHIFT_DB_PASSWORD. Secret: only ever handed to a child process's env, never to an event,
+   * log line or error message (spawnWithTimeout redacts it from captured output).
+   */
+  readonly dbPassword: string | undefined;
   /** Absolute path to the SQLite file backing the QueueStore (resolved against nightShiftRoot). */
   readonly queueDbPath: string;
   /** Absolute directory holding runs/<run-id>/events.jsonl (resolved against nightShiftRoot). */
@@ -172,6 +184,9 @@ export function loadConfig(
     dbPort: readPositiveNumber(env, "NIGHTSHIFT_DB_PORT", DEFAULT_DB_PORT),
     redisHost: env.NIGHTSHIFT_REDIS_HOST?.trim() || DEFAULT_REDIS_HOST,
     redisPort: readPositiveNumber(env, "NIGHTSHIFT_REDIS_PORT", DEFAULT_REDIS_PORT),
+    dbUsername: env.NIGHTSHIFT_DB_USERNAME?.trim() || undefined,
+    // not trimmed: a password may legitimately start or end with whitespace
+    dbPassword: env.NIGHTSHIFT_DB_PASSWORD === undefined || env.NIGHTSHIFT_DB_PASSWORD === "" ? undefined : env.NIGHTSHIFT_DB_PASSWORD,
     queueDbPath: toAbsolute(nightShiftRoot, env.NIGHTSHIFT_QUEUE_DB_PATH?.trim() || DEFAULT_QUEUE_DB_PATH),
     runsRoot: toAbsolute(nightShiftRoot, env.NIGHTSHIFT_RUNS_ROOT?.trim() || DEFAULT_RUNS_ROOT),
     workRoot: toAbsolute(nightShiftRoot, env.NIGHTSHIFT_WORK_ROOT?.trim() || DEFAULT_WORK_ROOT),

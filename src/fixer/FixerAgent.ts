@@ -42,6 +42,8 @@ export interface RealFixerAgentOptions {
   readonly workerId?: string;
   /** Per-task token cap, enforced before each model call; defaults to a generous ceiling if unset. */
   readonly maxTokensPerTask?: number;
+  /** The Fixer role's test-runner child env, handed to run_tests (never shown to the model). */
+  readonly childEnv?: Readonly<Record<string, string>>;
 }
 
 const DEFAULT_MAX_TOKENS_PER_TASK = 200_000;
@@ -63,6 +65,7 @@ export class RealFixerAgent implements FixerAgent {
     const runTests = createRunTestsTool({
       cwd: this.options.appPath,
       ...(this.options.timeoutMs !== undefined ? { timeoutMs: this.options.timeoutMs } : {}),
+      ...(this.options.childEnv ? { env: this.options.childEnv } : {}),
     });
     const getTask = createGetTaskTool(this.options.store);
 

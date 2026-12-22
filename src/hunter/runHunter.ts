@@ -1,6 +1,6 @@
 import type { TestRunner } from "../adapters/types.js";
 import type { EventLog } from "../events/EventLog.js";
-import { isInfrastructureFailure } from "../testrunner/infrastructureFailure.js";
+import { infrastructureFailureKind, type InfrastructureFailureKind } from "../testrunner/infrastructureFailure.js";
 import { testId as buildTestId } from "../testrunner/junit.js";
 import type { RunTestsOptions, TestCaseResult, TestRunResult } from "../testrunner/types.js";
 import { QueueStore } from "../queue/QueueStore.js";
@@ -18,7 +18,8 @@ import type { HunterAgent } from "./HunterAgent.js";
 export class InfrastructureFailureError extends Error {
   constructor(
     message: string,
-    readonly result: TestRunResult
+    readonly result: TestRunResult,
+    readonly kind: InfrastructureFailureKind = "runner"
   ) {
     super(message);
     this.name = "InfrastructureFailureError";
@@ -32,15 +33,19 @@ export class InfrastructureFailureError extends Error {
  * runFullSuiteRound and runIsolatedRerun keeps that "logged once, with these exact fields" contract
  * in one place.
  */
-function logInfrastructureFailure(ctx: HunterContext, result: TestRunResult): InfrastructureFailureError {
+function logInfrastructureFailure(ctx: HunterContext, result: TestRunResult, kind: InfrastructureFailureKind): InfrastructureFailureError {
   const stderrTail = result.stderr.split("\n").slice(-20).join("\n");
   ctx.events.write({
     agent: "hunter",
     task: null,
     type: "infrastructure_failure",
-    detail: `command=${result.command} cwd=${ctx.cwd} exit=${result.exitCode} cases=${result.cases.length} stderrTail=${JSON.stringify(stderrTail)}`,
+    detail: `kind=${kind} command=${result.command} cwd=${ctx.cwd} exit=${result.exitCode} cases=${result.cases.length} stderrTail=${JSON.stringify(stderrTail)}`,
   });
-  return new InfrastructureFailureError(`test runner failed: exit=${result.exitCode} cases=${result.cases.length}`, result);
+  return new InfrastructureFailureError(
+    `test runner failed (${kind}): exit=${result.exitCode} cases=${result.cases.length}`,
+    result,
+    kind
+  );
 }
 
 export interface HunterContext {
@@ -59,6 +64,8 @@ export interface HunterContext {
    * DB_DATABASE), logged on round_started. A name only -- never a username or password.
    */
   readonly configuredDbName?: string;
+  /** The role's complete test-runner child env (workspace/roleEnv.ts); contains secrets, never logged. */
+  readonly childEnv?: Readonly<Record<string, string>>;
 }
 
 /** Logs what a round is about to run: role, cwd, command and configured DB name. Never credentials. */
@@ -165,12 +172,14 @@ export async function runFullSuiteRound(ctx: HunterContext, seed: number): Promi
     cwd: ctx.cwd,
     randomOrderSeed: seed,
     ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
+    ...(ctx.childEnv ? { env: ctx.childEnv } : {}),
   };
   logRoundStarted(ctx, runOptions, "full_suite", null);
   const started = Date.now();
   const result = await ctx.runner.run(runOptions);
-  if (isInfrastructureFailure(result)) {
-    throw logInfrastructureFailure(ctx, result);
+  const fullSuiteInfraKind = infrastructureFailureKind(result);
+  if (fullSuiteInfraKind) {
+    throw logInfrastructureFailure(ctx, result, fullSuiteInfraKind);
   }
   ctx.events.write({
     agent: "hunter",
@@ -197,11 +206,13 @@ export async function runIsolatedRerun(ctx: HunterContext, testIdValue: string, 
     cwd: ctx.cwd,
     filter,
     ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
+    ...(ctx.childEnv ? { env: ctx.childEnv } : {}),
   };
   logRoundStarted(ctx, runOptions, "isolated", testIdValue);
   const result = await ctx.runner.run(runOptions);
-  if (isInfrastructureFailure(result)) {
-    throw logInfrastructureFailure(ctx, result);
+  const isolatedInfraKind = infrastructureFailureKind(result);
+  if (isolatedInfraKind) {
+    throw logInfrastructureFailure(ctx, result, isolatedInfraKind);
   }
   const matching = result.cases.find((testCase) => buildTestId(testCase) === testIdValue);
   ctx.events.write({

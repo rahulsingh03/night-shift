@@ -122,6 +122,36 @@ describe("runHuntCycle / runHuntLoop", () => {
     expect(readEvents(eventsPath).some((e) => e.type === "round_finished")).toBe(false);
   });
 
+  it("halts after 3 consecutive database connectivity failures, never recording a round", async () => {
+    const deniedBinary = join(dir, "denied-pest.mjs");
+    writeFileSync(
+      deniedBinary,
+      [
+        "#!/usr/bin/env node",
+        'import { writeFileSync } from "node:fs";',
+        "const args = process.argv.slice(2);",
+        'writeFileSync(args[args.indexOf("--log-junit") + 1], \'<testsuite><testcase name="t" class="FooTest"><error>x</error></testcase></testsuite>\', "utf8");',
+        "console.error(\"SQLSTATE[HY000] [1045] Access denied for user 'nightshift'\");",
+        "process.exit(2);",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+    chmodSync(deniedBinary, 0o755);
+    ctx = { ...ctx, runner: new PestRunner({ pestBinary: deniedBinary }) };
+
+    await expect(
+      runHuntLoop(ctx, 1000, () => false, 0, 0, { sleep: () => Promise.resolve(), minCycleIntervalMs: 0 })
+    ).rejects.toThrow(/3 consecutive database connectivity failures/);
+
+    const events = readEvents(eventsPath);
+    expect(events.filter((e) => e.type === "infrastructure_failure")).toHaveLength(3);
+    expect(events.find((e) => e.type === "infrastructure_failure")?.detail).toContain("kind=connectivity");
+    expect(events.some((e) => e.type === "worker_halted")).toBe(true);
+    expect(events.some((e) => e.type === "round_finished")).toBe(false);
+    expect(tallies.roundsSeen("FooTest::t")).toBe(0); // never tallied as a test failure
+  });
+
   it("confirms a test flaky across cycles once minRounds is reached, via the fake model, no network", async () => {
     // Cycle 0: fails with a message the fake agent's keyword classifier recognizes. Cycle 1: passes.
     // At minRounds=2 that's flaky.

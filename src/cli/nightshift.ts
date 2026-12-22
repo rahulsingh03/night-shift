@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,6 +8,9 @@ import { loadConfig } from "../config/env.js";
 import { EventLog } from "../events/EventLog.js";
 import { isFailedStopReason, Supervisor, type WorkerRole } from "../supervisor/Supervisor.js";
 import { checkWorkerContexts } from "../supervisor/workerContextCheck.js";
+import { runRoleDbCanary } from "../supervisor/roleDbCanary.js";
+import { buildRoleChildEnv } from "../workspace/roleEnv.js";
+import { worktreeEnv } from "../workspace/isolation.js";
 import { createRun, generateRunId, loadRun, runExists } from "../supervisor/RunStore.js";
 import { selectConfiguredAdapter } from "../supervisor/buildContexts.js";
 import { SpendLedger } from "../supervisor/spendLedger.js";
@@ -127,6 +131,31 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       events.write({ agent: "supervisor", task: null, type: "startup_smoke_test_failed", detail });
       throw new Error(`Startup smoke test failed (${adapter.name} adapter): ${detail}`);
     }
+  }
+
+  // Per-role database bootstrap + canary, for a Laravel target only (an artisan file in appPath):
+  // creates nightshift_test_<role> if missing, then reads back, inside the worktree and with the
+  // role's exact child env, which database and Redis DB the app really uses. A role whose database
+  // is not its own halts the run here, before any worker starts.
+  for (const handle of handles) {
+    if (adapter.name !== "pest" || !existsSync(join(handle.appPath, "artisan"))) {
+      events.write({ agent: "supervisor", task: null, type: "db_canary_skipped", detail: `role=${handle.role} reason=not a Laravel app (no artisan in ${handle.appPath})` });
+      continue;
+    }
+    const expected = worktreeEnv(handle.role, config);
+    const canary = await runRoleDbCanary({
+      role: handle.role,
+      appPath: handle.appPath,
+      childEnv: buildRoleChildEnv(handle.role, config),
+      expectedDatabase: expected.dbDatabase,
+      expectedRedisDb: expected.redisDb,
+    });
+    if (!canary.ok) {
+      const detail = `role=${handle.role} appPath=${handle.appPath}: ${canary.detail}`;
+      events.write({ agent: "supervisor", task: null, type: "db_canary_failed", detail });
+      throw new Error(`Database canary failed: ${detail}`);
+    }
+    events.write({ agent: "supervisor", task: null, type: "db_canary_passed", detail: `role=${handle.role} ${canary.detail}` });
   }
 
   const supervisor = new Supervisor({

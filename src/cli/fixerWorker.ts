@@ -3,6 +3,11 @@ import { loadConfig } from "../config/env.js";
 import { attemptOneFix } from "../fixer/runFixer.js";
 import { isPastDeadline, loadRun } from "../supervisor/RunStore.js";
 import { buildFixerResources } from "../supervisor/buildContexts.js";
+import { WORKER_HALTED_EXIT_CODE } from "../supervisor/workerHalt.js";
+
+/** Same limits as the Hunter: 3 connectivity failures in a row, or 5 infrastructure failures of any kind. */
+const MAX_CONSECUTIVE_CONNECTIVITY_FAILURES = 3;
+const MAX_CONSECUTIVE_INFRA_FAILURES = 5;
 
 /** How long to wait before checking the queue again when nothing is claimable: a genuine idle wait, not padding. */
 const IDLE_POLL_MS = 2_000;
@@ -42,11 +47,28 @@ async function main(): Promise<void> {
     stopRequested || isPastDeadline(record, new Date()) || resources.spendLedger.totalUsd() >= config.maxUsd;
 
   resources.events.write({ agent: "fixer", task: null, type: "worker_ready", detail: `runId=${runId}` });
+  let consecutiveInfra = 0;
+  let consecutiveConnectivity = 0;
   try {
     while (!shouldStop()) {
       resources.context.queue.reclaimExpiredLeases();
       const result = await attemptOneFix(resources.context);
-      if (result.outcome === "no_task") {
+      if (result.outcome === "infrastructure_failure") {
+        consecutiveInfra += 1;
+        consecutiveConnectivity = result.infrastructureKind === "connectivity" ? consecutiveConnectivity + 1 : 0;
+        if (consecutiveConnectivity >= MAX_CONSECUTIVE_CONNECTIVITY_FAILURES || consecutiveInfra >= MAX_CONSECUTIVE_INFRA_FAILURES) {
+          const reason = `halted after ${consecutiveInfra} consecutive infrastructure failures (${consecutiveConnectivity} database connectivity in a row): ${result.detail ?? "no detail"}`;
+          resources.events.write({ agent: "fixer", task: null, type: "worker_halted", detail: reason });
+          process.exitCode = WORKER_HALTED_EXIT_CODE;
+          break;
+        }
+        await sleep(IDLE_POLL_MS * 2 ** (consecutiveInfra - 1));
+        continue;
+      }
+      if (result.outcome !== "no_task") {
+        consecutiveInfra = 0;
+        consecutiveConnectivity = 0;
+      } else {
         await sleep(IDLE_POLL_MS); // a genuine idle wait: nothing claimable, not fake busywork
       }
     }

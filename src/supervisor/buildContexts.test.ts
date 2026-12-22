@@ -57,6 +57,8 @@ describe("buildHunterResources / buildFixerResources", () => {
       runsRoot: join(root, "runs"),
       workRoot: join(root, ".work"),
       nightShiftRoot: root,
+      dbUsername: undefined,
+      dbPassword: undefined,
       fakeModel: true,
       maxTokensPerTask: 200_000,
     };
