@@ -1,4 +1,7 @@
-import type { EventLog } from "../events/EventLog.js";
+import { appendFileSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
+import type { EventInput, EventLog } from "../events/EventLog.js";
+import { redactSecrets } from "../testrunner/spawnWithTimeout.js";
 import { isPastDeadline, markRunStopped, type RunRecord } from "./RunStore.js";
 import type { SpendLedger } from "./spendLedger.js";
 import { WORKER_HALTED_EXIT_CODE } from "./workerHalt.js";
@@ -8,8 +11,38 @@ export type WorkerRole = "hunter" | "fixer";
 /** The minimal shape of a child process the Supervisor needs; node:child_process's ChildProcess satisfies it. */
 export interface SupervisedProcess {
   readonly pid?: number | undefined;
+  /** The worker's stderr, when piped: its tail gives a crash's last error message. */
+  readonly stderr?: { on(event: "data", listener: (chunk: Buffer | string) => void): unknown } | null;
   on(event: "exit", listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown;
   kill(signal?: NodeJS.Signals): unknown;
+}
+
+/** Keeps this much of each worker's stderr (the tail), enough for the last error and its stack. */
+const STDERR_TAIL_CHARS = 8_000;
+/** worker_crashed carries at most this much of the last error message. */
+export const CRASH_MESSAGE_MAX_CHARS = 500;
+const ERROR_LINE = /error|fatal|exception|uncaught|unhandled/i;
+const SECRET_ASSIGNMENT = /\b(password|passwd|pwd|secret|token|api[_-]?key)(\s{0,3}[=:]\s{0,3})[^\s,;"']{1,200}/gi;
+
+/**
+ * The last error message in a worker's stderr tail: from the last line that looks like an error
+ * ("hunterWorker: fatal: Error: ...") to the end, else the last non-empty line. Secrets are
+ * redacted (env values whose key looks secret, and `password=...`-style assignments) before the
+ * first CRASH_MESSAGE_MAX_CHARS characters are kept.
+ */
+export function lastErrorMessage(stderrTail: string, env: Readonly<Record<string, string | undefined>>): string {
+  const lines = stderrTail.split("\n").map((line) => line.trimEnd()).filter((line) => line.length > 0);
+  if (lines.length === 0) return "no stderr captured";
+  let start = lines.length - 1;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if (ERROR_LINE.test(lines[i]!)) {
+      start = i;
+      break;
+    }
+  }
+  const definedEnv = Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+  const redacted = redactSecrets(lines.slice(start).join("\n"), definedEnv).replace(SECRET_ASSIGNMENT, "$1$2[redacted]");
+  return redacted.slice(0, CRASH_MESSAGE_MAX_CHARS);
 }
 
 export interface SupervisorOptions {
@@ -26,8 +59,14 @@ export interface SupervisorOptions {
   /** Base backoff before the first restart; doubles each consecutive crash, capped at maxBackoffMs. */
   readonly baseBackoffMs?: number;
   readonly maxBackoffMs?: number;
-  /** Consecutive crashes (with no successful run in between) before giving up on a role entirely. */
-  readonly maxConsecutiveCrashes?: number;
+  /** A role that crashes more than this many times within crashWindowMs fails the run (default 5). */
+  readonly maxCrashesInWindow?: number;
+  /** The sliding window for maxCrashesInWindow (default 10 minutes). */
+  readonly crashWindowMs?: number;
+  /** Env whose secret-looking values are redacted from crash messages (default process.env). */
+  readonly redactEnv?: Readonly<Record<string, string | undefined>>;
+  /** Human-readable run log shared by all runs (default <runsRoot>/night-shift.log). */
+  readonly logPath?: string;
   readonly clock?: () => number;
   readonly setTimer?: (fn: () => void, ms: number) => unknown;
   readonly clearTimer?: (handle: unknown) => void;
@@ -36,7 +75,8 @@ export interface SupervisorOptions {
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
 const DEFAULT_BASE_BACKOFF_MS = 1_000;
 const DEFAULT_MAX_BACKOFF_MS = 30_000;
-const DEFAULT_MAX_CONSECUTIVE_CRASHES = 5;
+const DEFAULT_MAX_CRASHES_IN_WINDOW = 5;
+const DEFAULT_CRASH_WINDOW_MS = 10 * 60 * 1000;
 /** Grace period between SIGTERM and SIGKILL when stopping a worker that does not exit on its own. */
 const KILL_GRACE_MS = 5_000;
 
@@ -51,8 +91,16 @@ export function isFailedStopReason(reason: StopReason | null): boolean {
 
 interface RoleState {
   process: SupervisedProcess | null;
+  /** Drives the backoff; reset by a clean exit. */
   consecutiveCrashes: number;
+  /** Clock times of recent crashes, pruned to the crash window. */
+  crashTimes: number[];
+  restarts: number;
   backoffTimer: unknown;
+}
+
+function newRoleState(): RoleState {
+  return { process: null, consecutiveCrashes: 0, crashTimes: [], restarts: 0, backoffTimer: null };
 }
 
 /**
@@ -64,8 +112,8 @@ interface RoleState {
  */
 export class Supervisor {
   private readonly roles: Record<WorkerRole, RoleState> = {
-    hunter: { process: null, consecutiveCrashes: 0, backoffTimer: null },
-    fixer: { process: null, consecutiveCrashes: 0, backoffTimer: null },
+    hunter: newRoleState(),
+    fixer: newRoleState(),
   };
   private stopping = false;
   private pollTimer: unknown = null;
@@ -111,8 +159,25 @@ export class Supervisor {
   private failRun(reason: StopReason, detail: string): void {
     if (this.stopping) return;
     this.failureDetail = detail;
-    this.options.events.write({ agent: "supervisor", task: null, type: "run_failed", detail: `reason=${reason} ${detail}` });
+    this.record({ agent: "supervisor", task: null, type: "run_failed", detail: `reason=${reason} ${detail}` });
     this.stop(reason);
+  }
+
+  /** Writes an event to events.jsonl and mirrors it as one line in runs/night-shift.log. */
+  private record(event: EventInput): void {
+    const written = this.options.events.write(event);
+    const logPath = this.options.logPath ?? join(this.options.runsRoot, "night-shift.log");
+    try {
+      mkdirSync(this.options.runsRoot, { recursive: true });
+      const oneLine = written.detail
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0)
+        .join(" | ");
+      appendFileSync(logPath, `${written.timestamp} run=${this.options.runId} ${written.type} ${oneLine}\n`, "utf8");
+    } catch {
+      // the human log is a convenience; events.jsonl (already written) is the record of truth
+    }
   }
 
   /** Checks deadline and budget right now, without waiting for the next poll tick. Exposed for tests. */
@@ -142,6 +207,11 @@ export class Supervisor {
     state.process = proc;
     this.options.events.write({ agent: "supervisor", task: null, type: "worker_started", detail: `role=${role} pid=${proc.pid ?? "?"}` });
 
+    let stderrTail = "";
+    proc.stderr?.on("data", (chunk) => {
+      stderrTail = (stderrTail + chunk.toString()).slice(-STDERR_TAIL_CHARS);
+    });
+
     proc.on("exit", (code, signal) => {
       state.process = null;
       if (this.stopping) return; // an expected stop; not a crash, no restart
@@ -153,6 +223,15 @@ export class Supervisor {
         type: "worker_exited",
         detail: `role=${role} code=${code ?? "null"} signal=${signal ?? "null"} clean=${clean}`,
       });
+      if (!clean) {
+        const message = lastErrorMessage(stderrTail, this.options.redactEnv ?? process.env);
+        this.record({
+          agent: "supervisor",
+          task: null,
+          type: "worker_crashed",
+          detail: `role=${role} exitCode=${code ?? "null"} signal=${signal ?? "null"} lastError=${message}`,
+        });
+      }
 
       if (code === WORKER_HALTED_EXIT_CODE) {
         // The worker itself already logged why (a "worker_halted" event, in its own agent's log
@@ -177,30 +256,36 @@ export class Supervisor {
       }
 
       state.consecutiveCrashes += 1;
-      const maxCrashes = this.options.maxConsecutiveCrashes ?? DEFAULT_MAX_CONSECUTIVE_CRASHES;
-      if (state.consecutiveCrashes > maxCrashes) {
+      const now = this.clock();
+      const windowMs = this.options.crashWindowMs ?? DEFAULT_CRASH_WINDOW_MS;
+      state.crashTimes = [...state.crashTimes.filter((at) => at > now - windowMs), now];
+      const maxCrashes = this.options.maxCrashesInWindow ?? DEFAULT_MAX_CRASHES_IN_WINDOW;
+      if (state.crashTimes.length > maxCrashes) {
+        const windowMin = Math.round(windowMs / 60_000);
         this.options.events.write({
           agent: "supervisor",
           task: null,
           type: "worker_exhausted",
-          detail: `role=${role} gave up after ${state.consecutiveCrashes} consecutive crashes`,
+          detail: `role=${role} crashed ${state.crashTimes.length} times in ${windowMin} min (max ${maxCrashes}); not restarted`,
         });
-        this.failRun("worker_exhausted", `role=${role} crashed ${state.consecutiveCrashes} times in a row`);
+        this.failRun("worker_exhausted", `role=${role} crashed ${state.crashTimes.length} times in ${windowMin} min (max ${maxCrashes})`);
         return;
       }
 
       const base = this.options.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS;
       const cap = this.options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
       const backoffMs = Math.min(base * 2 ** (state.consecutiveCrashes - 1), cap);
-      this.options.events.write({
-        agent: "supervisor",
-        task: null,
-        type: "worker_restarting",
-        detail: `role=${role} attempt=${state.consecutiveCrashes} backoffMs=${backoffMs}`,
-      });
       state.backoffTimer = this.setTimer(() => {
         state.backoffTimer = null;
-        if (!this.stopping) this.spawnRole(role);
+        if (this.stopping) return;
+        state.restarts += 1;
+        this.record({
+          agent: "supervisor",
+          task: null,
+          type: "worker_restarted",
+          detail: `role=${role} restartCount=${state.restarts} backoffMs=${backoffMs}`,
+        });
+        this.spawnRole(role);
       }, backoffMs);
     });
   }

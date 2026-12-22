@@ -15,6 +15,7 @@ let nextFakePid = 1;
 class FakeProcess extends EventEmitter implements SupervisedProcess {
   pid = nextFakePid++;
   killedWith: NodeJS.Signals[] = [];
+  readonly stderr = new EventEmitter();
   kill(signal?: NodeJS.Signals): boolean {
     this.killedWith.push(signal ?? "SIGTERM");
     return true;
@@ -138,8 +139,98 @@ describe("Supervisor", () => {
     expect(processes.hunter).toHaveLength(2); // restarted at once
   });
 
-  it("gives up on a role after maxConsecutiveCrashes and stops the whole run", async () => {
-    const supervisor = makeSupervisor({ baseBackoffMs: 10, maxBackoffMs: 10, maxConsecutiveCrashes: 2 });
+  function loggedEvents(): { type: string; detail: string }[] {
+    return readFileSync(join(runsRoot, "run-1", "events.jsonl"), "utf8")
+      .split("\n")
+      .filter((line) => line.length > 0)
+      .map((line) => JSON.parse(line) as { type: string; detail: string });
+  }
+
+  it("crash -> worker_crashed with role, exit code and the redacted last error -> worker_restarted after the backoff", () => {
+    const supervisor = makeSupervisor({
+      baseBackoffMs: 1_000,
+      maxBackoffMs: 30_000,
+      // eslint-disable-next-line sonarjs/no-hardcoded-passwords -- fake secret: the test checks it is redacted
+      redactEnv: { DB_PASSWORD: "hunter2-secret", PATH: "/usr/bin" },
+    });
+    supervisor.start();
+
+    const hunter = processes.hunter[0]!;
+    hunter.stderr.emit("data", Buffer.from("cycle 3 started\n"));
+    hunter.stderr.emit(
+      "data",
+      "hunterWorker: fatal: QueueStoreError: Cannot record a hypothesis: it is fixing (dsn mysql://u:hunter2-secret@db, api_key=sk-live-123)\n    at recordHypothesis (QueueStore.ts:202)\n"
+    );
+    hunter.exit(1);
+
+    const crashed = loggedEvents().find((e) => e.type === "worker_crashed");
+    expect(crashed?.detail).toContain("role=hunter exitCode=1");
+    expect(crashed?.detail).toContain("lastError=hunterWorker: fatal: QueueStoreError: Cannot record a hypothesis");
+    expect(crashed?.detail).toContain("at recordHypothesis");
+    expect(crashed?.detail).not.toContain("cycle 3 started");
+    expect(crashed?.detail).not.toContain("hunter2-secret");
+    expect(crashed?.detail).not.toContain("sk-live-123");
+    expect(loggedEvents().some((e) => e.type === "worker_restarted")).toBe(false); // backoff not elapsed yet
+
+    scheduler.advance(1_000);
+    expect(processes.hunter).toHaveLength(2);
+    const restarted = loggedEvents().find((e) => e.type === "worker_restarted");
+    expect(restarted?.detail).toBe("role=hunter restartCount=1 backoffMs=1000");
+
+    // the human log gets the same lines
+    const humanLog = readFileSync(join(runsRoot, "night-shift.log"), "utf8");
+    expect(humanLog).toMatch(/run=run-1 worker_crashed role=hunter exitCode=1 .*QueueStoreError/);
+    expect(humanLog).toMatch(/run=run-1 worker_restarted role=hunter restartCount=1 backoffMs=1000/);
+    expect(humanLog).not.toContain("hunter2-secret");
+
+    processes.hunter[1]!.exit(1); // second crash: backoff doubles, restart count goes up
+    scheduler.advance(2_000);
+    expect(loggedEvents().filter((e) => e.type === "worker_restarted").at(-1)?.detail).toBe("role=hunter restartCount=2 backoffMs=2000");
+    expect(supervisor.getStopReason()).toBeNull();
+  });
+
+  it("restart cap: more than 5 crashes within 10 minutes logs run_failed and stops the run, no further restart", async () => {
+    const supervisor = makeSupervisor({ baseBackoffMs: 10, maxBackoffMs: 10 });
+    supervisor.start();
+
+    for (let crash = 0; crash < 5; crash += 1) {
+      processes.fixer.at(-1)!.exit(1);
+      scheduler.advance(10);
+    }
+    expect(supervisor.getStopReason()).toBeNull(); // 5 crashes: still within the cap
+    expect(processes.fixer).toHaveLength(6);
+
+    processes.fixer.at(-1)!.exit(1); // the 6th within 10 minutes
+    scheduler.advance(10_000);
+
+    expect(processes.fixer).toHaveLength(6); // not restarted
+    expect(supervisor.getStopReason()).toBe("worker_exhausted");
+    expect(processes.hunter[0]!.killedWith).toContain("SIGTERM");
+    const events = loggedEvents();
+    expect(events.filter((e) => e.type === "worker_crashed")).toHaveLength(6);
+    expect(events.filter((e) => e.type === "worker_restarted")).toHaveLength(5);
+    expect(events.find((e) => e.type === "run_failed")?.detail).toContain("reason=worker_exhausted role=fixer crashed 6 times in 10 min (max 5)");
+    expect(readFileSync(join(runsRoot, "night-shift.log"), "utf8")).toContain("run_failed reason=worker_exhausted");
+    await supervisor.waitUntilStopped();
+    expect(loadRun(runsRoot, "run-1").stopReason).toBe("worker_exhausted");
+  });
+
+  it("restart cap is a sliding window: 6 crashes spread over more than 10 minutes keep restarting", () => {
+    const supervisor = makeSupervisor({ baseBackoffMs: 10, maxBackoffMs: 10 });
+    supervisor.start();
+
+    for (let crash = 0; crash < 8; crash += 1) {
+      processes.hunter.at(-1)!.exit(1);
+      scheduler.advance(3 * 60 * 1000); // one crash every 3 minutes: at most 4 in any 10-minute window
+    }
+
+    expect(supervisor.getStopReason()).toBeNull();
+    expect(processes.hunter).toHaveLength(9);
+    expect(loggedEvents().some((e) => e.type === "run_failed")).toBe(false);
+  });
+
+  it("gives up on a role after maxCrashesInWindow and stops the whole run", async () => {
+    const supervisor = makeSupervisor({ baseBackoffMs: 10, maxBackoffMs: 10, maxCrashesInWindow: 2 });
     supervisor.start();
 
     processes.hunter[0]!.exit(1);

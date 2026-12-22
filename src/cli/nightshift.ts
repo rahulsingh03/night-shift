@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig, redactedConfigSummary } from "../config/env.js";
+import { REPORT_ROLES, writeMorningReport } from "../report/morningReport.js";
 import { loadRepoDotenv } from "../config/loadDotenv.js";
 import { EventLog } from "../events/EventLog.js";
 import { isFailedStopReason, Supervisor, type WorkerRole } from "../supervisor/Supervisor.js";
@@ -170,10 +171,12 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     loadRunRecord: () => loadRun(config.runsRoot, runId),
     spawn: (role) => {
       const args = TSX_CLI_PATH ? [TSX_CLI_PATH, WORKER_SCRIPTS[role]] : [WORKER_SCRIPTS[role]];
+      // stderr is piped (and still echoed) so the supervisor can log a crash's last error message.
       const child = spawn(process.execPath, args, {
         env: { ...process.env, NIGHTSHIFT_RUN_ID: runId },
-        stdio: "inherit",
+        stdio: ["inherit", "inherit", "pipe"],
       });
+      child.stderr?.on("data", (chunk: Buffer) => process.stderr.write(chunk));
       return child;
     },
   });
@@ -190,6 +193,9 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 
   supervisor.start();
   await supervisor.waitUntilStopped();
+  const report = writeMorningReport(config.runsRoot, runId);
+  const health = REPORT_ROLES.map((role) => `${role}: ${report.workers[role].crashes} crashes, ${report.workers[role].restarts} restarts`);
+  console.log(`Morning report: runs/${runId}/morning-report.md (${health.join("; ")})`);
   const stopReason = supervisor.getStopReason();
   if (isFailedStopReason(stopReason)) {
     process.stderr.write(
