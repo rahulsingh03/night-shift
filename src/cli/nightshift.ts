@@ -13,7 +13,7 @@ import { checkWorkerContexts } from "../supervisor/workerContextCheck.js";
 import { runRoleDbCanary } from "../supervisor/roleDbCanary.js";
 import { roleEnv } from "../workspace/roleEnv.js";
 import { worktreeEnv } from "../workspace/isolation.js";
-import { createRun, generateRunId, loadRun, runExists } from "../supervisor/RunStore.js";
+import { createRun, generateRunId, loadRun, resumeRun, runExists, type ResumedRun } from "../supervisor/RunStore.js";
 import { selectConfiguredAdapter } from "../supervisor/buildContexts.js";
 import { SpendLedger } from "../supervisor/spendLedger.js";
 import { runPathsFor } from "../supervisor/paths.js";
@@ -61,11 +61,13 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   const config = loadConfig();
 
   let runId: string;
+  let resumed: ResumedRun | null = null;
   if (args.resumeRunId) {
     runId = args.resumeRunId;
     if (!runExists(config.runsRoot, runId)) {
       throw new Error(`--resume ${runId}: no such run in ${config.runsRoot}.`);
     }
+    resumed = resumeRun(config.runsRoot, runId);
   } else {
     runId = generateRunId();
     const baseCommit = resolvePinnedCommit(config.targetRepoPath);
@@ -83,12 +85,27 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   const adapter = selectConfiguredAdapter(config);
   const events = EventLog.forRun(runId, "supervisor", { runsRoot: config.runsRoot });
 
+  const activeTime = resumed
+    ? ` remainingHours=${resumed.remainingHours.toFixed(4)} activeHours=${resumed.activeHours.toFixed(4)} runHours=${record.runHours} previousStop=${resumed.previousStopReason ?? "none recorded"}`
+    : "";
   events.write({
     agent: "supervisor",
     task: null,
-    type: args.resumeRunId ? "run_resumed" : "run_started",
-    detail: `runId=${runId} fakeModel=${config.fakeModel} maxUsd=${config.maxUsd} deadlineAt=${record.deadlineAt}`,
+    type: resumed ? "run_resumed" : "run_started",
+    detail: `runId=${runId} fakeModel=${config.fakeModel} maxUsd=${config.maxUsd} deadlineAt=${record.deadlineAt}${activeTime}`,
   });
+  if (resumed?.remainingHours === 0) {
+    events.write({ agent: "supervisor", task: null, type: "run_stopped", detail: "deadline_reached" });
+    writeMorningReport(config.runsRoot, runId);
+    console.log(
+      `Night Shift run ${runId} stopped: deadline_reached. Nothing was resumed: its ${record.runHours} active hours are already used up ` +
+        `(${resumed.activeHours.toFixed(2)} h run so far). Start a new run instead.`
+    );
+    return;
+  }
+  if (resumed) {
+    console.log(`Resuming ${runId}: ${(resumed.remainingHours * 60).toFixed(1)} active minutes left, until ${record.deadlineAt}`);
+  }
   events.write({ agent: "supervisor", task: null, type: "config_resolved", detail: redactedConfigSummary(config) });
 
   const handles = setupIsolatedWorkspaces({

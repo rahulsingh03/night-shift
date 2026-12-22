@@ -21,9 +21,9 @@ if [ -f .env ]; then
 fi
 
 export NIGHTSHIFT_FAKE_MODEL=1
-# Bound the whole drill: the fixed deadline is set once at the first leg's start and never
-# extends on --resume, so giving it (wait + 10)s means the resumed leg stops on its own shortly
-# after it restarts, instead of running for the operator's real RUN_HOURS.
+# Bound the whole drill: RUN_HOURS counts active time over both legs, so giving it (wait + 10)s
+# means the resumed leg stops on its own shortly after it restarts, instead of running for the
+# operator's real RUN_HOURS.
 export RUN_HOURS
 RUN_HOURS="$(node -e "console.log((${WAIT_SECONDS} + 10) / 3600)")"
 

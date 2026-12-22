@@ -127,7 +127,7 @@ describe("nightshift main (real child processes, --fake-model)", () => {
   );
 
   it(
-    "--resume <run-id> reuses the same run and worktrees, and never extends the fixed deadline",
+    "--resume <run-id> reuses the same run and worktrees for the active time left, and stops at once when none is left",
     async () => {
       process.env.TARGET_REPO_PATH = targetRepoPath;
       process.env.RUN_HOURS = String(12 / 3600);
@@ -144,24 +144,42 @@ describe("nightshift main (real child processes, --fake-model)", () => {
       const firstRecord = loadRun(runsRoot, runId!);
       expect(firstRecord.status).toBe("stopped");
 
+      const readRunEvents = (): { agent: string; type: string; detail: string }[] =>
+        readFileSync(join(runsRoot, runId!, "events.jsonl"), "utf8")
+          .split("\n")
+          .filter((line) => line.length > 0)
+          .map((line) => JSON.parse(line) as { agent: string; type: string; detail: string });
+
+      // all the active time is used up: says so and stops, without starting a worker
+      await main(["--resume", runId!, "--fake-model"]);
+      expect(loadRun(runsRoot, runId!).stopReason).toBe("deadline_reached");
+      const afterUsedUp = readRunEvents();
+      expect(afterUsedUp.find((e) => e.type === "run_resumed")?.detail).toContain("remainingHours=0.0000");
+      expect(afterUsedUp.at(-1)).toMatchObject({ type: "run_stopped", detail: "deadline_reached" });
+      const usedUpSession = afterUsedUp.slice(afterUsedUp.findIndex((e) => e.type === "run_resumed"));
+      expect(usedUpSession.some((e) => e.type === "worker_started")).toBe(false);
+
+      // as if the first leg had been stopped after 4 of its 12 seconds: 8 seconds are left
+      writeFileSync(join(runsRoot, runId!, "run.json"), JSON.stringify({ ...firstRecord, activeSeconds: 4 }), "utf8");
+      const resumedAt = Date.now();
       await main(["--resume", runId!, "--fake-model"]);
 
-      // the same run id, the same fixed deadline (resume never extends it), stopped again
-      expect(readdirSync(runsRoot)).toEqual([runId]);
+      // the same run id, with a new deadline for the time left, stopped again
+      expect(readdirSync(runsRoot).filter((name) => name.startsWith("run-"))).toEqual([runId]);
       const secondRecord = loadRun(runsRoot, runId!);
-      expect(secondRecord.deadlineAt).toBe(firstRecord.deadlineAt);
+      expect(Date.parse(secondRecord.deadlineAt) - resumedAt).toBeGreaterThanOrEqual(8_000);
+      expect(Date.parse(secondRecord.deadlineAt) - resumedAt).toBeLessThan(10_000);
       expect(secondRecord.status).toBe("stopped");
+      expect(secondRecord.activeSeconds).toBeGreaterThanOrEqual(12);
 
-      const events = readFileSync(join(runsRoot, runId!, "events.jsonl"), "utf8")
-        .split("\n")
-        .filter((line) => line.length > 0)
-        .map((line) => JSON.parse(line) as { agent: string; type: string });
+      const events = readRunEvents();
+      expect(events.slice(afterUsedUp.length).some((e) => e.type === "worker_started")).toBe(true);
       expect(events.filter((e) => e.agent === "supervisor" && e.type === "run_started")).toHaveLength(1);
       expect(events.some((e) => e.agent === "supervisor" && e.type === "run_resumed")).toBe(true);
       // the worktree from the first leg is reused, not recreated: git worktree add would throw otherwise
-      expect(events.filter((e) => e.agent === "supervisor" && e.type === "run_stopped")).toHaveLength(2);
+      expect(events.filter((e) => e.agent === "supervisor" && e.type === "run_stopped")).toHaveLength(3);
     },
-    45_000
+    60_000
   );
 
   it(

@@ -2,7 +2,7 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { EventInput, EventLog } from "../events/EventLog.js";
 import { redactSecrets } from "../testrunner/spawnWithTimeout.js";
-import { isPastDeadline, markRunStopped, type RunRecord } from "./RunStore.js";
+import { isPastDeadline, markRunStopped, recordActiveTime, type RunRecord } from "./RunStore.js";
 import type { SpendLedger } from "./spendLedger.js";
 import { WORKER_HALTED_EXIT_CODE } from "./workerHalt.js";
 
@@ -52,7 +52,7 @@ export interface SupervisorOptions {
   readonly events: EventLog;
   /** Starts (or restarts) one role's worker process. Called once per role at start(), and again on an unexpected exit. */
   readonly spawn: (role: WorkerRole) => SupervisedProcess;
-  /** Checked on every deadline/budget poll; returns the current run record (so a resumed run's fixed deadline applies). */
+  /** Checked on every deadline/budget poll; returns the current run record (so a resumed run's own deadline applies). */
   readonly loadRunRecord: () => RunRecord;
   /** How often to poll the deadline/budget/backoff state, in ms. */
   readonly pollIntervalMs?: number;
@@ -106,7 +106,7 @@ function newRoleState(): RoleState {
 /**
  * Runs Hunter and Fixer as separate OS processes with distinct worker ids, restarts a crashed
  * worker with exponential backoff, and stops the whole run — gracefully, with a logged reason —
- * once the run's fixed deadline passes or its spend ledger reaches the budget cap. Nothing here
+ * once the run's active-time deadline passes or its spend ledger reaches the budget cap. Nothing here
  * ever pads idle time: the poll interval only checks stop conditions, and a role's own worker loop
  * decides what work (if any) to do between polls.
  */
@@ -180,9 +180,10 @@ export class Supervisor {
     }
   }
 
-  /** Checks deadline and budget right now, without waiting for the next poll tick. Exposed for tests. */
+  /** Persists active time, then checks deadline and budget, without waiting for the next poll tick. Exposed for tests. */
   checkNow(): void {
     if (this.stopping) return;
+    recordActiveTime(this.options.runsRoot, this.options.runId, new Date(this.clock()));
     const record = this.options.loadRunRecord();
     if (isPastDeadline(record, new Date(this.clock()))) {
       this.stop("deadline_reached");
@@ -312,7 +313,7 @@ export class Supervisor {
     }
 
     this.options.events.write({ agent: "supervisor", task: null, type: "run_stopped", detail: reason });
-    markRunStopped(this.options.runsRoot, this.options.runId, reason);
+    markRunStopped(this.options.runsRoot, this.options.runId, reason, new Date(this.clock()));
     this.resolveStopped?.();
   }
 }

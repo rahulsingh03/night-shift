@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { EventLog } from "../events/EventLog.js";
-import { createRun, loadRun } from "./RunStore.js";
+import { writeMorningReport } from "../report/morningReport.js";
+import { createRun, loadRun, resumeRun } from "./RunStore.js";
 import { SpendLedger } from "./spendLedger.js";
 import { isFailedStopReason, Supervisor, type SupervisedProcess, type WorkerRole } from "./Supervisor.js";
 import { WORKER_HALTED_EXIT_CODE } from "./workerHalt.js";
@@ -256,6 +257,53 @@ describe("Supervisor", () => {
     expect(processes.fixer[0]!.killedWith).toContain("SIGTERM");
     await supervisor.waitUntilStopped();
     expect(loadRun(runsRoot, "run-1").stopReason).toBe("deadline_reached");
+  });
+
+  it("resume: 5 min of a 15-min run, 30 min stopped, then exactly 10 more min; the report counts both sessions", () => {
+    const MINUTE = 60_000;
+    const runId = "run-15";
+    createRun(runsRoot, { runId, runHours: 0.25, maxUsd: 1, baseCommit: "abc", targetRepoPath: "/x", fakeModel: true, now: new Date(0) });
+    const runEvents = new EventLog(join(runsRoot, runId, "events.jsonl"), "supervisor");
+    const overrides = { runId, events: runEvents, loadRunRecord: () => loadRun(runsRoot, runId), baseBackoffMs: 1_000 };
+    const crash = (role: WorkerRole, message: string): void => {
+      const proc = processes[role].at(-1)!;
+      proc.stderr.emit("data", `Error: ${message}\n`);
+      proc.exit(1);
+      scheduler.advance(1_000); // the restart's backoff
+    };
+
+    // session 1: one Hunter crash + restart, stopped at 5 minutes
+    runEvents.write({ agent: "supervisor", task: null, type: "run_started", detail: `runId=${runId}` });
+    const first = makeSupervisor(overrides);
+    first.start();
+    crash("hunter", "before the resume");
+    scheduler.advance(2 * MINUTE);
+    expect(loadRun(runsRoot, runId).activeSeconds).toBe(121); // saved by the poll, not only on stop
+    scheduler.advance(3 * MINUTE - 1_000);
+    first.stop("signal");
+    expect(loadRun(runsRoot, runId).activeSeconds).toBe(300);
+
+    // session 2, 30 minutes later: one crash + restart of each role
+    scheduler.advance(30 * MINUTE);
+    expect(resumeRun(runsRoot, runId, new Date(scheduler.now)).remainingHours * 60).toBeCloseTo(10);
+    runEvents.write({ agent: "supervisor", task: null, type: "run_resumed", detail: `runId=${runId}` });
+    const second = makeSupervisor(overrides);
+    second.start();
+    crash("hunter", "after the resume");
+    crash("fixer", "fixer down");
+    scheduler.advance(10 * MINUTE - 3_000);
+    second.checkNow();
+    expect(second.getStopReason()).toBeNull(); // 9:59 into the session
+    scheduler.advance(1_000);
+    second.checkNow();
+    expect(second.getStopReason()).toBe("deadline_reached");
+    expect(loadRun(runsRoot, runId).activeSeconds).toBe(900);
+
+    const report = writeMorningReport(runsRoot, runId);
+    expect(report.sessions).toBe(2);
+    expect(report.stopReason).toBe("deadline_reached");
+    expect(report.workers.hunter).toEqual({ crashes: 2, restarts: 2, lastCrash: "Error: after the resume" });
+    expect(report.workers.fixer).toEqual({ crashes: 1, restarts: 1, lastCrash: "Error: fixer down" });
   });
 
   it("stops once the spend ledger reaches maxUsd, even before the deadline", async () => {

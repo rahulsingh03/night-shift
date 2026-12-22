@@ -275,9 +275,20 @@ describe("runHuntCycle / runHuntLoop", () => {
       expect(skipped?.detail).toContain("state=needs_human");
     });
 
-    it("an unexpected post-processing error is logged as cycle_error and the loop continues; 5 in a row halt it", async () => {
+    it("post-processing errors count toward the consecutive-error halt", async () => {
       const brokenAgent: HunterAgent = { hypothesize: () => Promise.reject(new Error("state machine exploded")) };
-      // every cycle suspects and confirms FooTest::c again only once, so make each cycle throw directly too
+      await expect(
+        runHuntLoop({ ...confirmingContext(["fail", "pass", "fail", "pass", "fail", "pass"]), agent: brokenAgent }, 1000, () => false, 0, 0, {
+          minCycleIntervalMs: 0,
+          sleep: () => Promise.resolve(),
+          maxConsecutiveCycleErrors: 1,
+        })
+      ).rejects.toThrow(/halted after 1 consecutive cycle errors/);
+      expect(readEvents(eventsPath).some((e) => e.type === "worker_halted")).toBe(true);
+    });
+
+    it("an unexpected post-processing error is logged as cycle_error and the loop continues", async () => {
+      const brokenAgent: HunterAgent = { hypothesize: () => Promise.reject(new Error("state machine exploded")) };
       let calls = 0;
       const next = await runHuntLoop({ ...confirmingContext(["fail", "pass", "fail", "pass", "fail", "pass"]), agent: brokenAgent }, 1000, () => (calls += 1) > 3, 0, 0, {
         minCycleIntervalMs: 0,

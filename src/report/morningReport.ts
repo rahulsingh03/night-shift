@@ -14,7 +14,10 @@ export interface RoleHealth {
 
 export interface MorningReport {
   readonly runId: string;
+  /** How many times the run was started or resumed; every count below spans all of them. */
+  readonly sessions: number;
   readonly stopReason: string | null;
+  /** Set only when the latest session failed: a failure that was later resumed is not the run's outcome. */
   readonly runFailed: string | null;
   readonly workers: Readonly<Record<ReportRole, RoleHealth>>;
   /** Tasks per terminal-ish outcome event, counted once per test. */
@@ -25,29 +28,37 @@ function roleOf(detail: string): string | null {
   return /\brole=(\w+)/.exec(detail)?.[1] ?? null;
 }
 
-/** Builds the report from a run's events: crashes/restarts per role come from worker_crashed/worker_restarted. */
+/**
+ * Builds the report from all of a run's events, across every session (start plus each --resume).
+ * Crashes/restarts per role come from worker_crashed/worker_restarted. Sessions logged by older
+ * versions only have `worker_exited clean=false` (still written next to worker_crashed, hence the
+ * max rather than a sum) and `worker_restarting` (replaced by worker_restarted, never both).
+ */
 export function buildMorningReport(runId: string, events: readonly NightShiftEvent[]): MorningReport {
   const workers = Object.fromEntries(
     REPORT_ROLES.map((role) => {
       const mine = events.filter((e) => roleOf(e.detail) === role);
       const crashes = mine.filter((e) => e.type === "worker_crashed");
+      const uncleanExits = mine.filter((e) => e.type === "worker_exited" && e.detail.includes("clean=false"));
       const last = crashes.at(-1);
       return [
         role,
         {
-          crashes: crashes.length,
-          restarts: mine.filter((e) => e.type === "worker_restarted").length,
-          lastCrash: last ? (/lastError=([\s\S]*)$/.exec(last.detail)?.[1] ?? null) : null,
+          crashes: Math.max(crashes.length, uncleanExits.length),
+          restarts: mine.filter((e) => e.type === "worker_restarted" || e.type === "worker_restarting").length,
+          lastCrash: last ? (/lastError=([\s\S]*)$/.exec(last.detail)?.[1] ?? null) : (uncleanExits.at(-1)?.detail ?? null),
         },
       ];
     })
   ) as Record<ReportRole, RoleHealth>;
 
   const distinctTasks = (type: string): number => new Set(events.filter((e) => e.type === type).map((e) => e.task)).size;
+  const latestSession = events.slice(events.findLastIndex((e) => e.type === "run_resumed") + 1);
   return {
     runId,
-    stopReason: events.filter((e) => e.type === "run_stopped").at(-1)?.detail ?? null,
-    runFailed: events.filter((e) => e.type === "run_failed").at(-1)?.detail ?? null,
+    sessions: events.filter((e) => e.type === "run_started" || e.type === "run_resumed").length,
+    stopReason: latestSession.filter((e) => e.type === "run_stopped").at(-1)?.detail ?? null,
+    runFailed: latestSession.filter((e) => e.type === "run_failed").at(-1)?.detail ?? null,
     workers,
     tasks: {
       confirmed_flaky: distinctTasks("confirmed_flaky"),
@@ -65,6 +76,7 @@ export function renderMorningReport(report: MorningReport): string {
     "",
     `Stopped: ${report.stopReason ?? "not stopped (still running or killed)"}`,
     ...(report.runFailed ? [`**Run failed:** ${report.runFailed}`] : []),
+    `Sessions: ${report.sessions} (counts below cover all of them)`,
     "",
     "## Workers",
     "",

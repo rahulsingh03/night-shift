@@ -44,6 +44,28 @@ describe("morning report", () => {
     expect(report.runFailed).toContain("role=fixer");
   });
 
+  it("counts a pre-resume session logged by an older version, and reports only the latest session's outcome", () => {
+    const report = buildMorningReport("run-3", [
+      event("run_started", "runId=run-3"),
+      event("worker_exited", "role=hunter code=1 signal=null clean=false"),
+      event("worker_restarting", "role=hunter attempt=1 backoffMs=1000"),
+      event("worker_exited", "role=fixer code=0 signal=null clean=true"),
+      event("run_failed", "reason=worker_halted role=hunter"),
+      event("run_stopped", "worker_halted"),
+      event("run_resumed", "runId=run-3 remainingHours=0.1"),
+      event("worker_exited", "role=hunter code=1 signal=null clean=false"),
+      event("worker_crashed", "role=hunter exitCode=1 signal=null lastError=Error: new"),
+      event("worker_restarted", "role=hunter restartCount=1 backoffMs=1000"),
+      event("run_stopped", "deadline_reached"),
+    ]);
+
+    expect(report.sessions).toBe(2);
+    expect(report.workers.hunter).toEqual({ crashes: 2, restarts: 2, lastCrash: "Error: new" });
+    expect(report.workers.fixer.crashes).toBe(0); // a clean exit is not a crash
+    expect(report.stopReason).toBe("deadline_reached");
+    expect(report.runFailed).toBeNull();
+  });
+
   it("writes morning-report.md and .json from the run's events.jsonl", () => {
     mkdirSync(join(dir, "run-2"), { recursive: true });
     const lines = [

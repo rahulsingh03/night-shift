@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export type RunStatus = "running" | "stopped";
@@ -6,7 +6,13 @@ export type RunStatus = "running" | "stopped";
 export interface RunRecord {
   readonly runId: string;
   readonly startedAt: string;
-  /** Fixed at creation from runHours; a --resume continues toward this same deadline, never extends it. */
+  /** The run's allowance of ACTIVE hours, fixed at creation. Absent only in records from older versions. */
+  readonly runHours?: number;
+  /** Seconds the run has actually been running, over every session; time spent stopped is never added. */
+  readonly activeSeconds?: number;
+  /** Up to when activeSeconds is counted; the next charge while running starts here. */
+  readonly activeCheckpointAt?: string;
+  /** When the current session runs out of active time; recomputed by every --resume (see resumeRun). */
   readonly deadlineAt: string;
   readonly maxUsd: number;
   readonly baseCommit: string;
@@ -16,8 +22,19 @@ export interface RunRecord {
   readonly stopReason?: string;
 }
 
+const MS_PER_HOUR = 60 * 60 * 1000;
+
 function runFilePath(runsRoot: string, runId: string): string {
   return join(runsRoot, runId, "run.json");
+}
+
+/** Atomic (temp file + rename): the workers read run.json while the supervisor keeps updating it. */
+function saveRun(runsRoot: string, record: RunRecord): RunRecord {
+  const path = runFilePath(runsRoot, record.runId);
+  const tempPath = `${path}.${process.pid}.tmp`;
+  writeFileSync(tempPath, `${JSON.stringify(record, null, 2)}\n`, "utf8");
+  renameSync(tempPath, path);
+  return record;
 }
 
 /** A short, sortable, filesystem- and branch-name-safe run id, e.g. "run-20261220-184512". */
@@ -46,7 +63,10 @@ export function createRun(runsRoot: string, input: CreateRunInput): RunRecord {
   const record: RunRecord = {
     runId: input.runId,
     startedAt: now.toISOString(),
-    deadlineAt: new Date(now.getTime() + input.runHours * 60 * 60 * 1000).toISOString(),
+    runHours: input.runHours,
+    activeSeconds: 0,
+    activeCheckpointAt: now.toISOString(),
+    deadlineAt: new Date(now.getTime() + Math.round(input.runHours * MS_PER_HOUR)).toISOString(),
     maxUsd: input.maxUsd,
     baseCommit: input.baseCommit,
     targetRepoPath: input.targetRepoPath,
@@ -54,8 +74,7 @@ export function createRun(runsRoot: string, input: CreateRunInput): RunRecord {
     status: "running",
   };
   mkdirSync(join(runsRoot, input.runId), { recursive: true });
-  writeFileSync(path, `${JSON.stringify(record, null, 2)}\n`, "utf8");
-  return record;
+  return saveRun(runsRoot, record);
 }
 
 export function loadRun(runsRoot: string, runId: string): RunRecord {
@@ -70,15 +89,82 @@ export function runExists(runsRoot: string, runId: string): boolean {
   return existsSync(runFilePath(runsRoot, runId));
 }
 
-/** Marks a run stopped (deadline reached, budget exhausted, or an explicit stop) with a short reason. */
-export function markRunStopped(runsRoot: string, runId: string, stopReason: string): RunRecord {
-  const record = loadRun(runsRoot, runId);
-  const updated: RunRecord = { ...record, status: "stopped", stopReason };
-  writeFileSync(runFilePath(runsRoot, runId), `${JSON.stringify(updated, null, 2)}\n`, "utf8");
-  return updated;
+/** Adds the time since the last checkpoint to activeSeconds; a stopped run is never charged. */
+function chargeActiveTime(record: RunRecord, now: Date): RunRecord {
+  if (record.status !== "running" || record.activeCheckpointAt === undefined) return record;
+  const elapsedMs = Math.max(0, now.getTime() - Date.parse(record.activeCheckpointAt));
+  const activeSeconds = Math.round((record.activeSeconds ?? 0) * 1000 + elapsedMs) / 1000;
+  return { ...record, activeSeconds, activeCheckpointAt: now.toISOString() };
 }
 
-/** True once `now` has passed the run's fixed deadline. */
+/** Persists the active time so far. Called on every supervisor poll, so a kill -9 loses at most one interval. */
+export function recordActiveTime(runsRoot: string, runId: string, now: Date = new Date()): RunRecord {
+  return saveRun(runsRoot, chargeActiveTime(loadRun(runsRoot, runId), now));
+}
+
+/** Marks a run stopped (deadline reached, budget exhausted, or an explicit stop) with a short reason. */
+export function markRunStopped(runsRoot: string, runId: string, stopReason: string, now: Date = new Date()): RunRecord {
+  const record = chargeActiveTime(loadRun(runsRoot, runId), now);
+  return saveRun(runsRoot, { ...record, status: "stopped", stopReason });
+}
+
+/**
+ * Active seconds of a run recorded before activeSeconds existed, from its events.jsonl: each session
+ * (run_started / run_resumed) lasts until the last event before the next one starts.
+ */
+function activeSecondsFromEvents(runsRoot: string, runId: string): number {
+  const path = join(runsRoot, runId, "events.jsonl");
+  if (!existsSync(path)) return 0;
+  let activeMs = 0;
+  let previousMs: number | null = null;
+  for (const line of readFileSync(path, "utf8").split("\n")) {
+    if (line.length === 0) continue;
+    const event = JSON.parse(line) as { timestamp: string; type: string };
+    const atMs = Date.parse(event.timestamp);
+    const startsSession = event.type === "run_started" || event.type === "run_resumed";
+    if (previousMs !== null && !startsSession) activeMs += Math.max(0, atMs - previousMs);
+    previousMs = atMs;
+  }
+  return activeMs / 1000;
+}
+
+export interface ResumedRun {
+  readonly record: RunRecord;
+  readonly activeHours: number;
+  /** 0 when the run's active time is already used up: the run stays stopped with deadline_reached. */
+  readonly remainingHours: number;
+  /** Why the previous session stopped; null when it was killed before it could record a reason. */
+  readonly previousStopReason: string | null;
+}
+
+/**
+ * Starts a new session of an existing run: deadline = now + (runHours - active hours so far). The
+ * time since the previous session ended (a stop, or the last checkpoint before a kill) is not charged.
+ */
+export function resumeRun(runsRoot: string, runId: string, now: Date = new Date()): ResumedRun {
+  const { stopReason: previousStopReason, ...previous } = loadRun(runsRoot, runId);
+  const runHours = previous.runHours ?? (Date.parse(previous.deadlineAt) - Date.parse(previous.startedAt)) / MS_PER_HOUR;
+  const activeSeconds = previous.activeSeconds ?? activeSecondsFromEvents(runsRoot, runId);
+  const remainingMs = Math.max(0, Math.round(runHours * MS_PER_HOUR - activeSeconds * 1000));
+  const base: RunRecord = { ...previous, runHours, activeSeconds };
+  const record: RunRecord =
+    remainingMs === 0
+      ? { ...base, status: "stopped", stopReason: "deadline_reached" }
+      : {
+          ...base,
+          status: "running",
+          activeCheckpointAt: now.toISOString(),
+          deadlineAt: new Date(now.getTime() + remainingMs).toISOString(),
+        };
+  return {
+    record: saveRun(runsRoot, record),
+    activeHours: (activeSeconds * 1000) / MS_PER_HOUR,
+    remainingHours: remainingMs / MS_PER_HOUR,
+    previousStopReason: previousStopReason ?? null,
+  };
+}
+
+/** True once `now` has passed the current session's deadline. */
 export function isPastDeadline(record: Pick<RunRecord, "deadlineAt">, now: Date = new Date()): boolean {
   return now.getTime() >= Date.parse(record.deadlineAt);
 }
