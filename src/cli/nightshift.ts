@@ -95,6 +95,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     workRoot: config.workRoot,
     nightShiftRoot: config.nightShiftRoot,
     protectedRepoPaths: config.protectedRepoPaths,
+    clonePaths: config.targetClonePaths,
     baseCommit: record.baseCommit,
     dbPrefix: config.dbPrefix,
     cachePrefix: config.cachePrefix,

@@ -704,6 +704,30 @@ describe("workspace isolation", () => {
     expect(existsSync(join(fixer!.appPath, "vendor", "autoload.php"))).toBe(true);
   });
 
+  it("clones TARGET_CLONE_PATHS into each worktree at setup and logs workspace_assets_cloned + a missing-path warning", () => {
+    mkdirSync(join(targetRepoPath, APP_SUBDIR, "public", "build"), { recursive: true });
+    writeFileSync(join(targetRepoPath, APP_SUBDIR, "public", "build", "manifest.json"), "{}\n", "utf8");
+    const eventsPath = join(root, "events.jsonl");
+    const events = new EventLog(eventsPath, "supervisor");
+
+    const handles = setupIsolatedWorkspaces({ ...options, events, clonePaths: [`${APP_SUBDIR}/public/build`, "nope/missing"] });
+
+    for (const handle of handles) {
+      const build = join(handle.appPath, "public", "build");
+      expect(lstatSync(build).isSymbolicLink()).toBe(false);
+      expect(existsSync(join(build, "manifest.json"))).toBe(true);
+    }
+    const lines = readFileSync(eventsPath, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as { type: string; detail: string });
+    const cloned = lines.filter((e) => e.type === "workspace_assets_cloned");
+    expect(cloned).toHaveLength(2);
+    expect(cloned[0]!.detail).toContain(`cloned=[${APP_SUBDIR}/public/build]`);
+    expect(lines.filter((e) => e.type === "workspace_asset_missing")).toHaveLength(2);
+
+    // a Hunter reuse (reset + clean) keeps the clone, and the second setup reuses it
+    setupIsolatedWorkspaces({ ...options, events, clonePaths: [`${APP_SUBDIR}/public/build`] });
+    expect(existsSync(join(handles[0]!.appPath, "public", "build", "manifest.json"))).toBe(true);
+  });
+
   it("createWorktree refuses a relative destination path: worktree paths must always be absolute", () => {
     expect(() => createWorktree(targetRepoPath, join("relative", "hunter"), options.baseCommit)).toThrow(/must be absolute/);
   });

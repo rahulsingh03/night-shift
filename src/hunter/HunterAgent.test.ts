@@ -40,7 +40,8 @@ describe("classifyByKeyword / FakeHunterAgent", () => {
     });
     expect(hypothesis.category).toBe("external_service");
     expect(hypothesis.notes).toContain("[fake-model]");
-    expect(hypothesis.notes).toContain("30%");
+    // the stub never writes a rate: the measured one is code's alone
+    expect(hypothesis.notes).not.toMatch(/%|rate/i);
   });
 });
 

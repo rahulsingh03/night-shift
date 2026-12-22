@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,8 +13,10 @@ export interface DoctorCheck {
   readonly ok: boolean;
   /** What was observed. Never contains a secret. */
   readonly detail: string;
-  /** One line telling the operator what to do when ok is false. */
+  /** One line telling the operator what to do when ok is false (or when warn is set). */
   readonly hint: string;
+  /** Not a failure (ok stays true, exit code unaffected), but worth the operator's attention. */
+  readonly warn?: boolean;
 }
 
 export interface CommandResult {
@@ -187,6 +189,7 @@ export async function runDoctor(env: NodeJS.ProcessEnv = process.env, deps: Doct
         : `${config.targetRepoPath}: ${firstLine(gitTarget.output)}`,
     hint: "Set TARGET_REPO_PATH to the absolute path of the target git checkout.",
   });
+  checks.push(clonePathsCheck(config));
   checks.push(mysqlCheck(config, deps));
   checks.push(await redisCheck(config, deps));
   checks.push(workRootCheck(config));
@@ -195,8 +198,28 @@ export async function runDoctor(env: NodeJS.ProcessEnv = process.env, deps: Doct
 }
 
 export function formatCheck(check: DoctorCheck): string {
-  const head = `${check.ok ? "PASS" : "FAIL"}  ${check.name.padEnd(12)} ${check.detail}`;
-  return check.ok || !check.hint ? head : `${head}\n      hint: ${check.hint}`;
+  let status = "FAIL";
+  if (check.ok) status = check.warn ? "WARN" : "PASS";
+  const head = `${status}  ${check.name.padEnd(12)} ${check.detail}`;
+  const showHint = (!check.ok || check.warn === true) && check.hint !== "";
+  return showHint ? `${head}\n      hint: ${check.hint}` : head;
+}
+
+/** WARN (never FAIL) when a TARGET_CLONE_PATHS entry does not exist in the target repo. */
+export function clonePathsCheck(config: NightShiftConfig): DoctorCheck {
+  const name = "clone paths";
+  if (config.targetClonePaths.length === 0) return { name, ok: true, detail: "none configured", hint: "" };
+  const missing = config.targetClonePaths.filter((path) => !existsSync(join(config.targetRepoPath, path)));
+  if (missing.length === 0) {
+    return { name, ok: true, detail: `all present: ${config.targetClonePaths.join(", ")}`, hint: "" };
+  }
+  return {
+    name,
+    ok: true,
+    warn: true,
+    detail: `missing in the target repo: ${missing.join(", ")}`,
+    hint: "Build them in the target repo first (e.g. npm run build), or remove them from TARGET_CLONE_PATHS.",
+  };
 }
 
 async function main(): Promise<void> {

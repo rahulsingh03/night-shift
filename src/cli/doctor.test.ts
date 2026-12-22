@@ -53,7 +53,18 @@ describe("nightshift:doctor", () => {
   it("passes every check when all dependencies are healthy", async () => {
     const checks = await runDoctor(env(), deps(), root);
     expect(checks.filter((c) => !c.ok)).toEqual([]);
-    expect(checks.map((c) => c.name)).toEqual(["node", "git", "php", "composer", "target repo", "mysql", "redis", "work dir", "model key"]);
+    expect(checks.map((c) => c.name)).toEqual(["node", "git", "php", "composer", "target repo", "clone paths", "mysql", "redis", "work dir", "model key"]);
+  });
+
+  it("warns (never fails) when a TARGET_CLONE_PATHS entry is missing in the target repo", async () => {
+    mkdirSync(join(target, "backend", "public", "build"), { recursive: true });
+    const checks = await runDoctor(env({ TARGET_CLONE_PATHS: "backend/public/build,backend/missing" }), deps(), root);
+    const clone = checks.find((c) => c.name === "clone paths")!;
+    expect(clone.ok).toBe(true);
+    expect(clone.warn).toBe(true);
+    expect(clone.detail).toContain("backend/missing");
+    expect(clone.detail).not.toContain("backend/public/build");
+    expect(formatCheck(clone)).toMatch(/^WARN .*\n {6}hint: /);
   });
 
   it("passes MySQL credentials via env only, never argv, and never prints the password", async () => {

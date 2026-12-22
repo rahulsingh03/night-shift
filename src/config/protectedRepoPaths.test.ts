@@ -58,6 +58,15 @@ describe("PROTECTED_REPO_PATHS", () => {
     expect(() => loadConfig(env(sibling, protectedRepo), root)).not.toThrow();
   });
 
+  it("parses TARGET_CLONE_PATHS as normalized relative paths and rejects ones leaving the repo", () => {
+    const config = loadConfig({ ...env(otherRepo, protectedRepo), TARGET_CLONE_PATHS: " backend/public/build/ , ./a//b " }, root);
+    expect(config.targetClonePaths).toEqual(["backend/public/build", "a/b"]);
+    expect(Object.isFrozen(config.targetClonePaths)).toBe(true);
+    for (const bad of ["../x", "/abs/path", "."]) {
+      expect(() => loadConfig({ ...env(otherRepo, protectedRepo), TARGET_CLONE_PATHS: bad }, root)).toThrow(/TARGET_CLONE_PATHS/);
+    }
+  });
+
   it("returns a frozen config", () => {
     const config = loadConfig(env(otherRepo, protectedRepo), root);
     expect(Object.isFrozen(config)).toBe(true);

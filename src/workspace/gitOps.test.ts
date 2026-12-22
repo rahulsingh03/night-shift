@@ -124,6 +124,17 @@ describe("git ops against a real fixture repo", () => {
     expect(existsSync(join(repoPath, "backend", "Scratch.php"))).toBe(false); // other untracked files still go
   });
 
+  it("resetWorktree keeps extra preserved paths (TARGET_CLONE_PATHS) while cleaning other untracked files", () => {
+    mkdirSync(join(repoPath, "backend", "public", "build"), { recursive: true });
+    writeFileSync(join(repoPath, "backend", "public", "build", "manifest.json"), "{}\n", "utf8");
+    writeFileSync(join(repoPath, "Scratch.php"), "<?php\n", "utf8");
+
+    resetWorktree(repoPath, ["backend/public/build"]);
+
+    expect(existsSync(join(repoPath, "backend", "public", "build", "manifest.json"))).toBe(true);
+    expect(existsSync(join(repoPath, "Scratch.php"))).toBe(false);
+  });
+
   it("checkoutDetached leaves HEAD detached at the given commit", () => {
     const commit = git(["rev-parse", "HEAD"], repoPath);
     createFixBranch(repoPath, "Foo::bar");

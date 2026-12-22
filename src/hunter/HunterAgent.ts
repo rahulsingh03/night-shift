@@ -56,7 +56,8 @@ export class FakeHunterAgent implements HunterAgent {
     const evidence = input.failureMessages[0] ?? "no failure message was captured";
     return Promise.resolve({
       category,
-      notes: `[fake-model] flake rate ${(input.flakeRate * 100).toFixed(0)}%; evidence: ${evidence}`,
+      // No rate here: the measured rate is code's alone (see flakeMeasurement.ts).
+      notes: `[fake-model] evidence: ${evidence}`,
     });
   }
 }

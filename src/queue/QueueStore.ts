@@ -2,6 +2,7 @@ import { mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname } from "node:path";
 import type { DatabaseSync as DatabaseSyncType, StatementSync } from "node:sqlite";
+import { MEASURED_PREFIX, stripModelRates } from "../hunter/flakeMeasurement.js";
 import type { FlakeCategory, TaskRecord, TaskState } from "./types.js";
 
 // Loaded through createRequire, not a static `import`, because Vite's builtin-module handling
@@ -188,6 +189,10 @@ export class QueueStore {
    * the Hunter agent's LLM step writes through its queue_recordHypothesis tool, once plain code has
    * already confirmed the test flaky with a provisional category; it may be called more than once
    * if the agent revises its hypothesis mid-run.
+   *
+   * The notes are the model's text, so: any rate or percentage in it is stripped, and the existing
+   * code-written `[measured]` line (the only source of a flake rate) is kept at the top, whatever
+   * the incoming notes contain.
    */
   recordHypothesis(testId: string, details: { category: FlakeCategory; notes: string }): TaskRecord {
     return this.inTransaction(() => {
@@ -198,7 +203,17 @@ export class QueueStore {
           `Cannot record a hypothesis for ${testId}: it is ${row.state}, not confirmed_flaky.`
         );
       }
-      this.applyUpdate(row.id, "confirmed_flaky", { category: details.category, notes: details.notes });
+      const isMeasured = (line: string): boolean => line.trimStart().startsWith(MEASURED_PREFIX);
+      const measured = (row.notes ?? "").split("\n").filter(isMeasured);
+      const hypothesis = stripModelRates(
+        details.notes
+          .split("\n")
+          .filter((line) => !isMeasured(line))
+          .join("\n")
+          .trim()
+      );
+      const notes = [...measured, ...(hypothesis ? [hypothesis] : [])].join("\n");
+      this.applyUpdate(row.id, "confirmed_flaky", { category: details.category, notes });
       return this.mustGetById(row.id);
     });
   }

@@ -4,6 +4,7 @@ import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { TestFrameworkAdapter } from "../adapters/types.js";
 import type { EventLog } from "../events/EventLog.js";
 import { classToFilePath, type Psr4Mapping } from "../fixer/classFilePath.js";
+import { cloneTargetAssets } from "./cloneAssets.js";
 import { checkoutDetached, resetWorktree } from "./gitOps.js";
 import { readDotenvFile } from "./dotenv.js";
 import { writeNightShiftPhpunitConfig } from "./phpunitConfig.js";
@@ -50,6 +51,11 @@ export interface IsolationOptions {
    * cannot be used to route around the guard.
    */
   readonly protectedRepoPaths?: readonly string[];
+  /**
+   * TARGET_CLONE_PATHS: repo-relative untracked/ignored paths cloned (never symlinked) into each
+   * worktree after it is created or reused; see cloneAssets.ts.
+   */
+  readonly clonePaths?: readonly string[];
   /** The one commit every role's worktree is pinned to, so Hunter and Fixer see the same code. */
   readonly baseCommit: string;
   readonly dbPrefix: string;
@@ -690,8 +696,25 @@ export function setupIsolatedWorkspaces(options: IsolationOptions): WorktreeHand
       // Clean checkout at the pinned base commit: the Hunter never commits anything of its own, so
       // any leftover scratch state from an earlier attempt (or process) is discarded, not carried
       // forward. The Fixer is deliberately never touched this way; see ensureRoleWorktree's doc.
-      resetWorktree(worktreePath);
+      resetWorktree(worktreePath, options.clonePaths ?? []);
       checkoutDetached(worktreePath, options.baseCommit);
+    }
+    if (options.clonePaths && options.clonePaths.length > 0) {
+      const clone = cloneTargetAssets({ targetRepoPath: options.targetRepoPath, worktreePath, clonePaths: options.clonePaths });
+      options.events?.write({
+        agent: "supervisor",
+        task: null,
+        type: "workspace_assets_cloned",
+        detail: `role=${role} cloned=[${clone.cloned.join(", ")}] reused=[${clone.reused.join(", ")}] tracked=[${clone.tracked.join(", ")}]`,
+      });
+      for (const missing of clone.missing) {
+        options.events?.write({
+          agent: "supervisor",
+          task: null,
+          type: "workspace_asset_missing",
+          detail: `role=${role} TARGET_CLONE_PATHS entry "${missing}" does not exist in ${options.targetRepoPath}; skipped`,
+        });
+      }
     }
     const appPath = join(worktreePath, options.appSubdir);
     const env = worktreeEnv(role, options);

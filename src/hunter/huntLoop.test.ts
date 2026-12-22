@@ -208,6 +208,10 @@ describe("runHuntCycle / runHuntLoop", () => {
       expect(task?.state).toBe("confirmed_flaky");
       expect(task?.category).toBe("external_service"); // the (fake) Hunter agent classified the evidence
       expect(resets).toBe(1);
+      // computed in code from the after-reset counts (2 failed of 4), never from model text
+      expect(task?.flakeRate).toBe(0.5);
+      expect(task?.notes?.split("\n")[0]).toMatch(/^\[measured\] flakeRate=0\.5 failed=2 of 4 runs after reset/);
+      expect(readEvents(eventsPath).find((e) => e.type === "confirmed_flaky")?.detail).toContain("flakeRate=0.5");
 
       const events = readEvents(eventsPath);
       const classified = events.find((e) => e.type === "flake_classified");

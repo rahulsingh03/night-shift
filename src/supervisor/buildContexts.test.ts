@@ -60,6 +60,7 @@ describe("buildHunterResources / buildFixerResources", () => {
       dbUsername: undefined,
       dbPassword: undefined,
       protectedRepoPaths: [],
+      targetClonePaths: [],
       fakeModel: true,
       maxTokensPerTask: 200_000,
     };

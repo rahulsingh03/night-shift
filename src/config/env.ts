@@ -5,7 +5,7 @@
  */
 
 import { realpathSync } from "node:fs";
-import { isAbsolute, resolve, sep } from "node:path";
+import { isAbsolute, posix, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /**
@@ -82,6 +82,12 @@ export interface NightShiftConfig {
    * may not be one or sit inside one) and never place a worktree in. Comma-separated in the env.
    */
   readonly protectedRepoPaths: readonly string[];
+  /**
+   * TARGET_CLONE_PATHS: paths relative to the target repo (e.g. backend/public/build) that are
+   * untracked or ignored there, yet a test run needs; each is cloned (never symlinked) into every
+   * worktree at setup. Comma-separated in the env; each must stay inside the repo.
+   */
+  readonly targetClonePaths: readonly string[];
   /** True when the run must make no real model calls and spend nothing. */
   readonly fakeModel: boolean;
   /**
@@ -160,6 +166,23 @@ function readProtectedRepoPaths(env: NodeJS.ProcessEnv): string[] {
   return entries.map((entry) => resolve(entry));
 }
 
+/** Parses TARGET_CLONE_PATHS: comma-separated, relative, normalized, never escaping the repo. */
+function readClonePaths(env: NodeJS.ProcessEnv): string[] {
+  const raw = env.TARGET_CLONE_PATHS?.trim();
+  if (!raw) return [];
+  const entries = raw.split(",").map((entry) => entry.trim()).filter((entry) => entry.length > 0);
+  return entries.map((entry) => {
+    let normalized = posix.normalize(entry.replace(/\\/g, "/"));
+    while (normalized.length > 1 && normalized.endsWith("/")) normalized = normalized.slice(0, -1);
+    if (isAbsolute(entry) || normalized === "." || normalized === ".." || normalized.startsWith("../")) {
+      throw new NightShiftConfigError(
+        `TARGET_CLONE_PATHS entries must be relative paths inside the target repo; got ${JSON.stringify(entry)}.`
+      );
+    }
+    return normalized;
+  });
+}
+
 function realOrResolved(path: string): string {
   try {
     return realpathSync(path);
@@ -200,6 +223,7 @@ export function redactedConfigSummary(config: NightShiftConfig): string {
     `workRoot=${config.workRoot}`,
     `runsRoot=${config.runsRoot}`,
     `protectedRepoPaths=${config.protectedRepoPaths.length > 0 ? config.protectedRepoPaths.join(",") : "none"}`,
+    `targetClonePaths=${config.targetClonePaths.length > 0 ? config.targetClonePaths.join(",") : "none"}`,
   ].join(" ");
 }
 
@@ -244,6 +268,7 @@ export function loadConfig(
     omegaModel,
     targetRepoPath,
     protectedRepoPaths,
+    targetClonePaths: Object.freeze(readClonePaths(env)),
     appSubdir: env.TARGET_APP_SUBDIR?.trim() || DEFAULT_APP_SUBDIR,
     targetAdapter: readTargetAdapter(env),
     targetTestCommand: env.TARGET_TEST_COMMAND?.trim() || undefined,

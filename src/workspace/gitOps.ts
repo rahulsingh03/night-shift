@@ -67,9 +67,10 @@ export const PRESERVED_WORKTREE_FILES = ["phpunit.nightshift.xml", ".env.testing
  * for each {@link PRESERVED_WORKTREE_FILES} entry (a basename pattern, so it matches inside the app
  * subdirectory too). Never `-x`: ignored files (vendor/, the target's own caches) are left alone.
  */
-export function resetWorktree(worktreePath: string): void {
+export function resetWorktree(worktreePath: string, extraPreserved: readonly string[] = []): void {
   runGit(["reset", "--hard", "-q"], worktreePath);
-  const exclusions = PRESERVED_WORKTREE_FILES.flatMap((path) => ["-e", path]);
+  // extraPreserved: repo-relative TARGET_CLONE_PATHS entries, anchored at the worktree root.
+  const exclusions = [...PRESERVED_WORKTREE_FILES, ...extraPreserved.map((path) => `/${path}`)].flatMap((path) => ["-e", path]);
   runGit(["clean", "-fd", ...exclusions], worktreePath);
 }
 
@@ -99,8 +100,13 @@ export function deleteBranchIfExists(worktreePath: string, branch: string): void
  * Cleans up a failed fix attempt so the next one starts fresh: discards edits, returns to the
  * pinned base commit (detached), and removes the stale fix branch so it can be recreated.
  */
-export function abandonFixAttempt(worktreePath: string, baseCommit: string, branch: string): void {
-  resetWorktree(worktreePath);
+export function abandonFixAttempt(
+  worktreePath: string,
+  baseCommit: string,
+  branch: string,
+  extraPreserved: readonly string[] = []
+): void {
+  resetWorktree(worktreePath, extraPreserved);
   checkoutDetached(worktreePath, baseCommit);
   deleteBranchIfExists(worktreePath, branch);
 }

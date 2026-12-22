@@ -15,6 +15,7 @@ import { runPathsFor, type RunPaths } from "./paths.js";
 import { resetRoleState } from "./roleStateReset.js";
 import { ensureWorktreeIntegrity, worktreeEnv } from "../workspace/isolation.js";
 import { roleEnv } from "../workspace/roleEnv.js";
+import { cloneTargetAssets } from "../workspace/cloneAssets.js";
 
 /**
  * Builds the one TestFrameworkAdapter a run's Hunter and Fixer share, from TARGET_ADAPTER (default
@@ -150,15 +151,28 @@ export function buildFixerResources(config: NightShiftConfig, runId: string, bas
     cheatPatterns: runner.cheatPatterns(),
     childEnv,
     baseline: { cachePath: paths.fixerBaselinePath },
-    ensureWorkspaceIntegrity: () =>
-      ensureWorktreeIntegrity(paths.fixerAppPath, worktreeEnv("fixer", config), {
-        targetRepoPath: config.targetRepoPath,
-        appSubdir: config.appSubdir,
-        dbHost: config.dbHost,
-        dbPort: config.dbPort,
-        redisHost: config.redisHost,
-        redisPort: config.redisPort,
-      }),
+    preservedPaths: config.targetClonePaths,
+    ensureWorkspaceIntegrity: () => {
+      const repaired = [
+        ...ensureWorktreeIntegrity(paths.fixerAppPath, worktreeEnv("fixer", config), {
+          targetRepoPath: config.targetRepoPath,
+          appSubdir: config.appSubdir,
+          dbHost: config.dbHost,
+          dbPort: config.dbPort,
+          redisHost: config.redisHost,
+          redisPort: config.redisPort,
+        }),
+      ];
+      if (config.targetClonePaths.length > 0) {
+        const clone = cloneTargetAssets({
+          targetRepoPath: config.targetRepoPath,
+          worktreePath: paths.fixerWorktreePath,
+          clonePaths: config.targetClonePaths,
+        });
+        repaired.push(...clone.cloned);
+      }
+      return repaired;
+    },
   };
 
   return {

@@ -11,6 +11,7 @@ import { QueueStore } from "../queue/QueueStore.js";
 import type { Classification } from "./classify.js";
 import { classify, MIN_ROUNDS } from "./classify.js";
 import { HunterTallyStore } from "./HunterTallyStore.js";
+import { measuredFlakeRate, measuredNotesLine } from "./flakeMeasurement.js";
 import type { HunterAgent } from "./HunterAgent.js";
 
 /**
@@ -177,15 +178,14 @@ export async function hypothesizeForConfirmed(
       flakeRate: task.flakeRate ?? 0,
       failureMessages: tally.messages,
     });
-    if (task.category !== hypothesis.category || task.notes !== hypothesis.notes) {
-      queue.recordHypothesis(testIdValue, hypothesis);
-    }
+    // Always through recordHypothesis: it strips any model-written rate and keeps the measured line.
+    const recorded = queue.recordHypothesis(testIdValue, hypothesis);
     tallies.delete(testIdValue);
     events.write({
       agent: "hunter",
       task: testIdValue,
       type: "confirmed_flaky",
-      detail: `category=${hypothesis.category} notes=${hypothesis.notes}`,
+      detail: `flakeRate=${recorded.flakeRate ?? "unmeasured"} category=${recorded.category ?? "unknown"} notes=${recorded.notes ?? ""}`,
     });
   }
 }
@@ -365,10 +365,12 @@ export async function confirmSuspectedFlaky(ctx: HunterContext, testIdValue: str
   ctx.events.write({ agent: "hunter", task: testIdValue, type: "flake_classified", detail: `verdict=${verdict} ${evidence}` });
 
   if (verdict === "flaky") {
+    // The rate is computed here, from the after-reset counts only: never from a model's text.
+    const measurement = { passed, failed };
     ctx.queue.confirmFlaky(testIdValue, {
-      flakeRate: passed / (passed + failed),
+      flakeRate: measuredFlakeRate(measurement),
       category: "unknown",
-      notes: `awaiting hypothesis; ${evidence}`,
+      notes: `${measuredNotesLine(measurement, evidence)}\nawaiting hypothesis`,
     });
   } else {
     ctx.queue.markUnstableEnvironment(testIdValue, `not flaky after a state reset; ${evidence}`);

@@ -41,6 +41,8 @@ export interface FixerContext {
    * every verification.
    */
   readonly ensureWorkspaceIntegrity?: () => readonly string[];
+  /** Repo-relative TARGET_CLONE_PATHS: kept by every per-attempt reset (never git-cleaned). */
+  readonly preservedPaths?: readonly string[];
   /**
    * Baseline-aware full-suite verification: before the first edit, the full suite runs `runs` times
    * (default 3) on the pinned commit and tests failing in all of them become known_broken, cached at
@@ -116,7 +118,7 @@ function checkIntegrity(ctx: FixerContext, task: string, when: string): void {
 
 /** Resets a failed attempt (abandonFixAttempt) and immediately re-checks the generated files survived. */
 function abandonAndCheck(ctx: FixerContext, task: TaskRecord, branch: string): void {
-  abandonFixAttempt(ctx.worktreePath, ctx.baseCommit, branch);
+  abandonFixAttempt(ctx.worktreePath, ctx.baseCommit, branch, ctx.preservedPaths ?? []);
   checkIntegrity(ctx, task.testId, "after reset");
 }
 
