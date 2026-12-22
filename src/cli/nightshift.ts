@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -16,7 +16,7 @@ import { roleEnv } from "../workspace/roleEnv.js";
 import { worktreeEnv } from "../workspace/isolation.js";
 import { createRun, generateRunId, loadRun, resumeRun, runExists, type ResumedRun } from "../supervisor/RunStore.js";
 import { selectConfiguredAdapter } from "../supervisor/buildContexts.js";
-import { RunLock } from "../supervisor/runLock.js";
+import { globalLockPath, RunLock, runLockPath } from "../supervisor/runLock.js";
 import { SUPERVISOR_PID_ENV } from "../supervisor/workerGuard.js";
 import { SpendLedger } from "../supervisor/spendLedger.js";
 import { runPathsFor } from "../supervisor/paths.js";
@@ -69,42 +69,42 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
  * given, since a flag the operator just typed should win over whatever the shell happened to have
  * set). Resolves or creates the run record, sets up (or reuses) Hunter's and Fixer's isolated
  * worktrees, then starts the supervisor, which spawns each role as its own OS process and enforces
- * the deadline and spend cap. Refuses to resume a run whose previous supervisor or workers are alive.
+ * the deadline and spend cap. Refuses to start or resume while another run's supervisor or workers
+ * are alive, before creating or changing anything in a run folder.
  */
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
   const args = parseArgs(argv);
   if (args.fakeModel) process.env.NIGHTSHIFT_FAKE_MODEL = "1";
   const config = loadConfig();
 
-  let runId: string;
-  if (args.resumeRunId) {
-    runId = args.resumeRunId;
-    if (!runExists(config.runsRoot, runId)) {
-      throw new Error(`--resume ${runId}: no such run in ${config.runsRoot}.`);
-    }
-  } else {
-    runId = generateRunId();
-    const baseCommit = resolvePinnedCommit(config.targetRepoPath);
-    createRun(config.runsRoot, {
-      runId,
-      runHours: config.runHours,
-      maxUsd: config.maxUsd,
-      baseCommit,
-      targetRepoPath: config.targetRepoPath,
-      fakeModel: config.fakeModel,
-    });
+  const runId = args.resumeRunId ?? generateRunId();
+  if (args.resumeRunId && !runExists(config.runsRoot, runId)) {
+    throw new Error(`--resume ${runId}: no such run in ${config.runsRoot}.`);
   }
 
-  const lock = RunLock.acquire(join(config.runsRoot, runId), runId); // before resumeRun changes run.json
+  mkdirSync(config.workRoot, { recursive: true });
+  const locks = [RunLock.acquire(globalLockPath(config.workRoot), runId)];
   try {
-    await runSession(config, runId, args.resumeRunId ? resumeRun(config.runsRoot, runId) : null, lock);
+    if (!args.resumeRunId) {
+      createRun(config.runsRoot, {
+        runId,
+        runHours: config.runHours,
+        maxUsd: config.maxUsd,
+        baseCommit: resolvePinnedCommit(config.targetRepoPath),
+        targetRepoPath: config.targetRepoPath,
+        fakeModel: config.fakeModel,
+      });
+    }
+    // Still needed: the same run could be resumed with another work root, past the global lock.
+    locks.push(RunLock.acquire(runLockPath(join(config.runsRoot, runId)), runId));
+    await runSession(config, runId, args.resumeRunId ? resumeRun(config.runsRoot, runId) : null, locks);
   } finally {
-    lock.release();
+    for (const lock of locks) lock.release();
   }
 }
 
 /** One session of a run, from its start or resume until it stops and every worker has exited. */
-async function runSession(config: NightShiftConfig, runId: string, resumed: ResumedRun | null, lock: RunLock): Promise<void> {
+async function runSession(config: NightShiftConfig, runId: string, resumed: ResumedRun | null, locks: readonly RunLock[]): Promise<void> {
   const record = loadRun(config.runsRoot, runId);
   const adapter = selectConfiguredAdapter(config);
   const events = EventLog.forRun(runId, "supervisor", { runsRoot: config.runsRoot });
@@ -225,7 +225,7 @@ async function runSession(config: NightShiftConfig, runId: string, resumed: Resu
         env: { ...process.env, NIGHTSHIFT_RUN_ID: runId, [SUPERVISOR_PID_ENV]: String(process.pid) },
         stdio: ["inherit", "inherit", "pipe", "ipc"],
       });
-      if (child.pid !== undefined) lock.setWorker(role, child.pid);
+      if (child.pid !== undefined) for (const lock of locks) lock.setWorker(role, child.pid);
       workerExits.push(new Promise((resolve) => child.once("exit", () => resolve())));
       child.stderr?.on("data", (chunk: Buffer) => process.stderr.write(chunk));
       return child;

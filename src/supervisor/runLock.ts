@@ -8,13 +8,21 @@ export interface LockedProcess {
   readonly pid: number;
   /** When that process started, so a pid the OS has since given to another program is not mistaken for it. */
   readonly startedAt: string | null;
+  /** The run it belongs to. Absent only in locks written by older versions. */
+  readonly runId?: string;
 }
 
 /** ps rounds to the second, and Linux derives the time from the boot time, which can shift slightly. */
 const START_TIME_TOLERANCE_MS = 2_000;
 
+/** One session per run. */
 export function runLockPath(runDir: string): string {
   return join(runDir, "run.lock");
+}
+
+/** One run at a time per work root: every run uses the same worktrees and test databases. */
+export function globalLockPath(workRoot: string): string {
+  return join(workRoot, "night-shift.lock");
 }
 
 function processStartTime(pid: number): string | null {
@@ -28,8 +36,8 @@ function processStartTime(pid: number): string | null {
   }
 }
 
-function describeProcess(name: string, pid: number): LockedProcess {
-  return { name, pid, startedAt: processStartTime(pid) };
+function describeProcess(name: string, pid: number, runId: string): LockedProcess {
+  return { name, pid, startedAt: processStartTime(pid), runId };
 }
 
 /** When the start time cannot be read, a process with that pid counts as the recorded one: refusing is the safe mistake. */
@@ -44,7 +52,7 @@ function isStillRunning(entry: LockedProcess): boolean {
   return Math.abs(Date.parse(startedAt) - Date.parse(entry.startedAt)) <= START_TIME_TOLERANCE_MS;
 }
 
-/** The processes a run's lock names that are still alive. Empty for a missing or unreadable lock. */
+/** The processes a lock names that are still alive. Empty for a missing or unreadable lock. */
 function liveProcesses(path: string): LockedProcess[] {
   let entries: LockedProcess[];
   try {
@@ -56,27 +64,34 @@ function liveProcesses(path: string): LockedProcess[] {
 }
 
 export class RunLockedError extends Error {
-  constructor(runId: string, readonly processes: readonly LockedProcess[]) {
+  /** `requestedRunId` names the holder only when an older lock does not. */
+  constructor(requestedRunId: string, readonly processes: readonly LockedProcess[]) {
     const named = processes.map((p) => `${p.name} pid ${p.pid}`).join(", ");
     super(
-      `Run ${runId} is still in use by a previous session: ${named}. ` +
+      `Night Shift is already running ${processes[0]?.runId ?? requestedRunId}: ${named}. ` +
         `Wait for it to finish, or stop it with: kill ${processes.map((p) => p.pid).join(" ")}`
     );
     this.name = "RunLockedError";
   }
 }
 
-/** The run's pid file, held by its supervisor. A lock left behind by a kill -9 is stale once its processes are gone. */
+/**
+ * A pid file held by a run's supervisor, at {@link runLockPath} or {@link globalLockPath}. A lock left
+ * behind by a kill -9 is stale once its processes are gone.
+ */
 export class RunLock {
   private entries: LockedProcess[];
 
-  private constructor(private readonly path: string) {
-    this.entries = [describeProcess("supervisor", process.pid)];
+  private constructor(
+    private readonly path: string,
+    private readonly runId: string
+  ) {
+    this.entries = [describeProcess("supervisor", process.pid, runId)];
   }
 
-  /** Throws {@link RunLockedError} while the previous session's supervisor or any of its workers is alive. */
-  static acquire(runDir: string, runId: string): RunLock {
-    const lock = new RunLock(runLockPath(runDir));
+  /** Throws {@link RunLockedError} while the holder's supervisor or any of its workers is alive. */
+  static acquire(path: string, runId: string): RunLock {
+    const lock = new RunLock(path, runId);
     const tempPath = lock.writeTemp();
     try {
       for (;;) {
@@ -88,7 +103,7 @@ export class RunLock {
         }
         const alive = liveProcesses(lock.path);
         if (alive.length > 0) throw new RunLockedError(runId, alive);
-        rmSync(lock.path, { force: true });
+        lock.removeStale(runId);
       }
     } finally {
       rmSync(tempPath, { force: true });
@@ -97,7 +112,7 @@ export class RunLock {
 
   /** Records a role's worker process, replacing that role's previous one. */
   setWorker(role: string, pid: number): void {
-    this.save([...this.entries.filter((entry) => entry.name !== role), describeProcess(role, pid)]);
+    this.save([...this.entries.filter((entry) => entry.name !== role), describeProcess(role, pid, this.runId)]);
   }
 
   /** Drops the supervisor's hold; the file stays only if a worker is somehow still alive. */
@@ -105,6 +120,28 @@ export class RunLock {
     const workers = this.entries.filter((entry) => entry.name !== "supervisor" && isStillRunning(entry));
     if (workers.length > 0) this.save(workers);
     else rmSync(this.path, { force: true });
+  }
+
+  /**
+   * Moves the stale lock aside before deleting it. Another start may have replaced it with its own
+   * since it was read; that one is put back, not deleted.
+   */
+  private removeStale(runId: string): void {
+    const asidePath = `${this.path}.${process.pid}.stale`;
+    try {
+      renameSync(this.path, asidePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return; // already removed by another start
+      throw error;
+    }
+    try {
+      const alive = liveProcesses(asidePath);
+      if (alive.length === 0) return;
+      linkSync(asidePath, this.path);
+      throw new RunLockedError(runId, alive);
+    } finally {
+      rmSync(asidePath, { force: true });
+    }
   }
 
   private save(entries: LockedProcess[]): void {

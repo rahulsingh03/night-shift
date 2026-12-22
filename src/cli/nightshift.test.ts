@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { NightShiftEvent } from "../events/EventLog.js";
 import { readEventLines } from "../events/readEvents.js";
-import { RunLock } from "../supervisor/runLock.js";
+import { globalLockPath, RunLock, runLockPath } from "../supervisor/runLock.js";
 import { loadRun } from "../supervisor/RunStore.js";
 import { failureBanner, main } from "./nightshift.js";
 
@@ -273,14 +273,17 @@ describe("nightshift main (real child processes, --fake-model)", () => {
       for (const pid of [supervisor.pid!, ...workerPids, ...testPids]) if (isAlive(pid)) process.kill(pid, "SIGKILL");
     });
 
-    it("SIGKILL on the supervisor: workers and their test processes exit within 10s; --resume is refused only until then", async () => {
+    it("SIGKILL on the supervisor: workers and their test processes exit within 10s; a new run or --resume is refused only until then", async () => {
       const everyone = [...workerPids, ...testPids];
       expect(everyone).toHaveLength(4);
       expect(everyone.every(isAlive)).toBe(true);
 
-      const refusal: unknown = await main(["--resume", runId, "--fake-model"]).catch((error: unknown) => error);
-      expect(String(refusal)).toContain(`supervisor pid ${supervisor.pid}`);
-      for (const pid of workerPids) expect(String(refusal)).toContain(`pid ${pid}`);
+      for (const args of [["--resume", runId, "--fake-model"], ["--fake-model"]]) {
+        const refusal: unknown = await main(args).catch((error: unknown) => error);
+        expect(String(refusal)).toContain(`already running ${runId}: supervisor pid ${supervisor.pid}`);
+        for (const pid of workerPids) expect(String(refusal)).toContain(`pid ${pid}`);
+      }
+      expect(listRuns(runsRoot)).toEqual([runId]); // the refused new run left no folder
       expect(ofType("run_resumed")).toEqual([]); // refused before touching the run
 
       supervisor.kill("SIGKILL");
@@ -289,7 +292,10 @@ describe("nightshift main (real child processes, --fake-model)", () => {
       const orphaned = ofType("worker_orphaned");
       expect(orphaned.map((e) => e.agent).sort((a, b) => a.localeCompare(b))).toEqual(["fixer", "hunter"]);
       expect(orphaned.find((e) => e.agent === "hunter")!.detail).toContain(`killedTestPids=${testPids[0]}`);
-      expect(() => RunLock.acquire(join(runsRoot, runId), runId).release()).not.toThrow(); // the leftover lock is stale
+      for (const path of [runLockPath(join(runsRoot, runId)), globalLockPath(join(root, ".work"))]) {
+        expect(existsSync(path)).toBe(true); // left behind by the kill, but stale
+        expect(() => RunLock.acquire(path, "run-next").release()).not.toThrow();
+      }
     }, 30_000);
 
     it("SIGTERM on the supervisor: it waits for the busy workers, leaving no worker, test process or lock behind", async () => {
@@ -298,7 +304,8 @@ describe("nightshift main (real child processes, --fake-model)", () => {
       await exited;
       expect([...workerPids, ...testPids].filter(isAlive)).toEqual([]);
       expect(ofType("worker_orphaned")).toEqual([]);
-      expect(existsSync(join(runsRoot, runId, "run.lock"))).toBe(false);
+      expect(existsSync(runLockPath(join(runsRoot, runId)))).toBe(false);
+      expect(existsSync(globalLockPath(join(root, ".work")))).toBe(false);
       expect(loadRun(runsRoot, runId)).toMatchObject({ status: "stopped", stopReason: "signal" });
     }, 30_000);
   });
