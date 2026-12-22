@@ -10,6 +10,7 @@ import { selectAdapter } from "../adapters/selectAdapter.js";
 import type { TestFrameworkAdapter } from "../adapters/types.js";
 import { SpendLedger } from "./spendLedger.js";
 import { runPathsFor, type RunPaths } from "./paths.js";
+import { worktreeEnv } from "../workspace/isolation.js";
 
 /**
  * Builds the one TestFrameworkAdapter a run's Hunter and Fixer share, from TARGET_ADAPTER (default
@@ -67,7 +68,15 @@ export function buildHunterResources(config: NightShiftConfig, runId: string): H
         maxTokensPerTask: config.maxTokensPerTask,
       });
 
-  const context: HunterContext = { runner, cwd: paths.hunterAppPath, queue, tallies, agent, events };
+  const context: HunterContext = {
+    runner,
+    cwd: paths.hunterAppPath,
+    queue,
+    tallies,
+    agent,
+    events,
+    configuredDbName: worktreeEnv("hunter", config).dbDatabase,
+  };
 
   return {
     paths,

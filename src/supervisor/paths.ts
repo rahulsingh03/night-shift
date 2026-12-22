@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import type { NightShiftConfig } from "../config/env.js";
 
 /** Every filesystem path one run touches, derived once from config + runId so nothing drifts. */
@@ -14,7 +14,18 @@ export interface RunPaths {
   readonly fixerAppPath: string;
 }
 
+/**
+ * Every path returned is absolute, because runsRoot and workRoot must already be (loadConfig
+ * resolves them). A relative root is refused outright rather than joined: a relative cwd handed to
+ * a worker that spawns pest with that cwd *and* a cwd-relative binary path resolves the binary
+ * twice, which is the ENOENT run-20261221-204501's Hunter halted on.
+ */
 export function runPathsFor(config: Pick<NightShiftConfig, "runsRoot" | "workRoot" | "appSubdir">, runId: string): RunPaths {
+  for (const [name, value] of [["runsRoot", config.runsRoot], ["workRoot", config.workRoot]] as const) {
+    if (!isAbsolute(value)) {
+      throw new Error(`runPathsFor: ${name} must be absolute (loadConfig resolves it); got "${value}".`);
+    }
+  }
   const runDir = join(config.runsRoot, runId);
   const hunterWorktreePath = join(config.workRoot, "hunter");
   const fixerWorktreePath = join(config.workRoot, "fixer");

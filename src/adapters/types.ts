@@ -11,6 +11,8 @@ export type WorkerRole = "hunter" | "fixer";
  */
 export interface TestRunner {
   run(options: RunTestsOptions): Promise<TestRunResult>;
+  /** The command line run() would execute for these options (no secrets), for a round_started log line. Optional. */
+  describeCommand?(options: RunTestsOptions): string;
 }
 
 /**

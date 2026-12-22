@@ -56,6 +56,7 @@ describe("buildHunterResources / buildFixerResources", () => {
       queueDbPath: ".omega-state/nightshift.sqlite",
       runsRoot: join(root, "runs"),
       workRoot: join(root, ".work"),
+      nightShiftRoot: root,
       fakeModel: true,
       maxTokensPerTask: 200_000,
     };

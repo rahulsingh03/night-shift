@@ -2,7 +2,7 @@ import type { TestRunner } from "../adapters/types.js";
 import type { EventLog } from "../events/EventLog.js";
 import { isInfrastructureFailure } from "../testrunner/infrastructureFailure.js";
 import { testId as buildTestId } from "../testrunner/junit.js";
-import type { TestCaseResult, TestRunResult } from "../testrunner/types.js";
+import type { RunTestsOptions, TestCaseResult, TestRunResult } from "../testrunner/types.js";
 import { QueueStore } from "../queue/QueueStore.js";
 import type { Classification } from "./classify.js";
 import { classify, MIN_ROUNDS } from "./classify.js";
@@ -54,6 +54,22 @@ export interface HunterContext {
   readonly events: EventLog;
   readonly minRounds?: number;
   readonly timeoutMs?: number;
+  /**
+   * The per-role test database name Night Shift configured for this worktree (its .env.testing
+   * DB_DATABASE), logged on round_started. A name only -- never a username or password.
+   */
+  readonly configuredDbName?: string;
+}
+
+/** Logs what a round is about to run: role, cwd, command and configured DB name. Never credentials. */
+function logRoundStarted(ctx: HunterContext, options: RunTestsOptions, mode: "full_suite" | "isolated", task: string | null): void {
+  const command = ctx.runner.describeCommand?.(options) ?? "<adapter does not describe its command>";
+  ctx.events.write({
+    agent: "hunter",
+    task,
+    type: "round_started",
+    detail: `role=hunter mode=${mode} cwd=${ctx.cwd} command=${command} configuredDb=${ctx.configuredDbName ?? "unknown"}`,
+  });
 }
 
 export interface AppliedOutcome {
@@ -145,12 +161,14 @@ export async function hypothesizeForConfirmed(
 
 /** Runs the full suite once with the given random seed, applies observations, and hypothesizes. */
 export async function runFullSuiteRound(ctx: HunterContext, seed: number): Promise<AppliedOutcome[]> {
-  const started = Date.now();
-  const result = await ctx.runner.run({
+  const runOptions: RunTestsOptions = {
     cwd: ctx.cwd,
     randomOrderSeed: seed,
     ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
-  });
+  };
+  logRoundStarted(ctx, runOptions, "full_suite", null);
+  const started = Date.now();
+  const result = await ctx.runner.run(runOptions);
   if (isInfrastructureFailure(result)) {
     throw logInfrastructureFailure(ctx, result);
   }
@@ -175,11 +193,13 @@ export async function runIsolatedRerun(ctx: HunterContext, testIdValue: string, 
   const task = ctx.queue.getByTestId(testIdValue);
   if (task && task.state !== "candidate") return null; // already past candidate; nothing to do
 
-  const result = await ctx.runner.run({
+  const runOptions: RunTestsOptions = {
     cwd: ctx.cwd,
     filter,
     ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
-  });
+  };
+  logRoundStarted(ctx, runOptions, "isolated", testIdValue);
+  const result = await ctx.runner.run(runOptions);
   if (isInfrastructureFailure(result)) {
     throw logInfrastructureFailure(ctx, result);
   }

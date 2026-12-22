@@ -91,6 +91,37 @@ describe("runHuntCycle / runHuntLoop", () => {
     expect(tallies.roundsSeen("FooTest::a")).toBe(1);
   });
 
+  it("emits round_started (role, cwd, command, configured DB name) before the round runs", async () => {
+    process.env.NIGHTSHIFT_TEST_JUNIT = `<testsuite>${caseXml("a", "FooTest", false)}</testsuite>`;
+    ctx = { ...ctx, configuredDbName: "nightshift_test_hunter" };
+
+    await runHuntCycle(ctx, { baseSeed: 1000, cycleNumber: 0, isolatedRerunsPerCycle: 0 });
+
+    const events = readEvents(eventsPath);
+    const startedIdx = events.findIndex((e) => e.type === "round_started");
+    const finishedIdx = events.findIndex((e) => e.type === "round_finished");
+    expect(startedIdx).toBeGreaterThanOrEqual(0);
+    expect(startedIdx).toBeLessThan(finishedIdx);
+    const detail = events[startedIdx]!.detail;
+    expect(detail).toContain("role=hunter");
+    expect(detail).toContain(`cwd=${dir}`);
+    expect(detail).toContain("--random-order-seed=1000");
+    expect(detail).toContain("configuredDb=nightshift_test_hunter");
+    expect(detail).not.toMatch(/password|DB_USERNAME/i);
+  });
+
+  it("regression: a relative cwd is refused before spawn and treated as an infrastructure failure, never a round", async () => {
+    ctx = { ...ctx, runner: new PestRunner(), cwd: join(".work", "hunter", "backend") };
+
+    await expect(runHuntCycle(ctx, { baseSeed: 1000, cycleNumber: 0, isolatedRerunsPerCycle: 0 })).rejects.toThrow(
+      /test runner failed/
+    );
+
+    const failure = readEvents(eventsPath).find((e) => e.type === "infrastructure_failure");
+    expect(failure?.detail).toContain("[spawn refused] relative path");
+    expect(readEvents(eventsPath).some((e) => e.type === "round_finished")).toBe(false);
+  });
+
   it("confirms a test flaky across cycles once minRounds is reached, via the fake model, no network", async () => {
     // Cycle 0: fails with a message the fake agent's keyword classifier recognizes. Cycle 1: passes.
     // At minRounds=2 that's flaky.

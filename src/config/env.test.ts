@@ -1,7 +1,7 @@
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { loadConfig, NightShiftConfigError } from "./env.js";
+import { loadConfig, NIGHTSHIFT_PACKAGE_ROOT, NightShiftConfigError } from "./env.js";
 
 const MODEL = "openai:gpt-4o-mini";
 const TARGET_PATH = "/Users/example/programs/drop2";
@@ -23,15 +23,16 @@ describe("loadConfig", () => {
     expect(config.cachePrefix).toBe("nightshift_cache_");
     expect(config.redisPrefix).toBe("nightshift:");
     expect(config.queuePrefix).toBe("nightshift_queue_");
-    expect(config.queueDbPath).toBe(".omega-state/nightshift.sqlite");
+    expect(config.queueDbPath).toBe(join(NIGHTSHIFT_PACKAGE_ROOT, ".omega-state", "nightshift.sqlite"));
     expect(config.fakeModel).toBe(false);
     expect(config.appSubdir).toBe("backend");
     expect(config.dbHost).toBe("127.0.0.1");
     expect(config.dbPort).toBe(3306);
     expect(config.redisHost).toBe("127.0.0.1");
     expect(config.redisPort).toBe(6379);
-    expect(config.runsRoot).toBe("runs");
-    expect(config.workRoot).toBe(".work");
+    expect(config.runsRoot).toBe(join(NIGHTSHIFT_PACKAGE_ROOT, "runs"));
+    expect(config.workRoot).toBe(join(NIGHTSHIFT_PACKAGE_ROOT, ".work"));
+    expect(config.nightShiftRoot).toBe(NIGHTSHIFT_PACKAGE_ROOT);
     expect(config.maxTokensPerTask).toBe(200_000);
     expect(config.targetAdapter).toBe("auto");
     expect(config.targetTestCommand).toBeUndefined();
@@ -76,8 +77,23 @@ describe("loadConfig", () => {
     expect(config.dbPort).toBe(3307);
     expect(config.redisHost).toBe("cache.local");
     expect(config.redisPort).toBe(6380);
-    expect(config.runsRoot).toBe("custom-runs");
-    expect(config.workRoot).toBe("custom-work");
+    expect(config.runsRoot).toBe(join(NIGHTSHIFT_PACKAGE_ROOT, "custom-runs"));
+    expect(config.workRoot).toBe(join(NIGHTSHIFT_PACKAGE_ROOT, "custom-work"));
+  });
+
+  it("regression: resolves relative workRoot/runsRoot/queueDbPath against the package root, never process.cwd()", () => {
+    const packageRoot = join(tmpdir(), "nightshift-pkg-root");
+    const config = loadConfig({ ...BASE_ENV, NIGHTSHIFT_WORK_ROOT: ".work", NIGHTSHIFT_RUNS_ROOT: "runs" }, packageRoot);
+    expect(config.workRoot).toBe(join(packageRoot, ".work"));
+    expect(config.runsRoot).toBe(join(packageRoot, "runs"));
+    expect(config.queueDbPath).toBe(join(packageRoot, ".omega-state", "nightshift.sqlite"));
+    expect(NIGHTSHIFT_PACKAGE_ROOT.startsWith("/")).toBe(true);
+  });
+
+  it("keeps an already-absolute path setting as is, regardless of the package root", () => {
+    const absoluteWork = join(tmpdir(), "elsewhere", ".work");
+    const config = loadConfig({ ...BASE_ENV, NIGHTSHIFT_WORK_ROOT: absoluteWork }, "/some/other/root");
+    expect(config.workRoot).toBe(absoluteWork);
   });
 
   it("requires TARGET_REPO_PATH", () => {

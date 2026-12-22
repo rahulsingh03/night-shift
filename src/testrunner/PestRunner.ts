@@ -66,6 +66,11 @@ export class PestRunner {
     return { ok: false, detail: `"${binary} --version" in ${cwd} exited ${exitCode}: ${truncateOutput(output, 500)}` };
   }
 
+  /** The command run() would execute, with the per-call temp junit path shown as a placeholder. */
+  describeCommand(options: RunTestsOptions): string {
+    return `${this.resolveBinary(options.cwd)} ${this.buildArgs(options, "<junit.xml>").join(" ")}`;
+  }
+
   private resolveBinary(cwd: string): string {
     return this.pestBinary ?? join(cwd, "vendor", "bin", "pest");
   }

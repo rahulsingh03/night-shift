@@ -330,7 +330,10 @@ function ensureRoleWorktree(
 }
 
 /** Builds the per-role env values. Each field is namespaced so no two roles ever share state. */
-export function worktreeEnv(role: WorkerRole, options: IsolationOptions): WorktreeEnv {
+export function worktreeEnv(
+  role: WorkerRole,
+  options: Pick<IsolationOptions, "dbPrefix" | "cachePrefix" | "redisPrefix" | "queuePrefix">
+): WorktreeEnv {
   return {
     dbDatabase: `${options.dbPrefix}${role}`,
     cachePrefix: `${options.cachePrefix}${role}_`,

@@ -1,12 +1,12 @@
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { EventLog } from "../events/EventLog.js";
 import { createRun, loadRun } from "./RunStore.js";
 import { SpendLedger } from "./spendLedger.js";
-import { Supervisor, type SupervisedProcess, type WorkerRole } from "./Supervisor.js";
+import { isFailedStopReason, Supervisor, type SupervisedProcess, type WorkerRole } from "./Supervisor.js";
 import { WORKER_HALTED_EXIT_CODE } from "./workerHalt.js";
 
 let nextFakePid = 1;
@@ -177,7 +177,7 @@ describe("Supervisor", () => {
     expect(supervisor.getStopReason()).toBe("budget_exhausted");
   });
 
-  it("does not restart a worker that halted deliberately (WORKER_HALTED_EXIT_CODE), unlike an ordinary crash", async () => {
+  it("a role that halts deliberately (WORKER_HALTED_EXIT_CODE) is never restarted and fails the whole run", async () => {
     const supervisor = makeSupervisor({ baseBackoffMs: 10, maxBackoffMs: 10 });
     supervisor.start();
 
@@ -185,8 +185,30 @@ describe("Supervisor", () => {
     scheduler.advance(10_000); // plenty of time for any backoff timer to have fired, if one had been scheduled
 
     expect(processes.hunter).toHaveLength(1); // never restarted
-    expect(supervisor.getStopReason()).toBeNull(); // the run itself keeps going (e.g. fixer may still work)
-    expect(processes.fixer).toHaveLength(1); // the other role is unaffected
+    expect(supervisor.getStopReason()).toBe("worker_halted");
+    expect(isFailedStopReason(supervisor.getStopReason())).toBe(true);
+    expect(supervisor.getFailureDetail()).toContain("role=hunter");
+    // the other role is stopped too, not left idling
+    expect(processes.fixer).toHaveLength(1);
+    expect(processes.fixer[0]!.killedWith).toContain("SIGTERM");
+    await supervisor.waitUntilStopped();
+    expect(loadRun(runsRoot, "run-1").stopReason).toBe("worker_halted");
+
+    const logged = readFileSync(join(runsRoot, "run-1", "events.jsonl"), "utf8")
+      .split("\n")
+      .filter((line) => line.length > 0)
+      .map((line) => JSON.parse(line) as { type: string; detail: string });
+    const failed = logged.find((e) => e.type === "run_failed");
+    expect(failed?.detail).toContain("reason=worker_halted");
+    expect(logged.findIndex((e) => e.type === "run_failed")).toBeLessThan(logged.findIndex((e) => e.type === "run_stopped"));
+  });
+
+  it("deadline and budget stops are not failures; worker_exhausted is", () => {
+    expect(isFailedStopReason("deadline_reached")).toBe(false);
+    expect(isFailedStopReason("budget_exhausted")).toBe(false);
+    expect(isFailedStopReason("signal")).toBe(false);
+    expect(isFailedStopReason(null)).toBe(false);
+    expect(isFailedStopReason("worker_exhausted")).toBe(true);
   });
 
   it("does not restart a worker that exits after stop() was called", async () => {

@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { isAbsolute } from "node:path";
 
 export interface SpawnResult {
   readonly exitCode: number;
@@ -22,6 +23,15 @@ export interface SpawnWithTimeoutOptions {
  * which stack's test runner is being driven.
  */
 export function spawnWithTimeout(command: string, args: readonly string[], options: SpawnWithTimeoutOptions): Promise<SpawnResult> {
+  // Never spawn with a relative cwd, or a relative binary *path* (a bare name like "git" or a
+  // shell command template is fine: PATH/sh resolve those). Node resolves a relative binary path
+  // against the child's cwd, so a relative cwd plus a cwd-joined relative binary doubles the path.
+  // Refused as an exit -1 result, not a throw, so callers classify it as an infrastructure failure.
+  const relativeBinary = !options.shell && command.includes("/") && !isAbsolute(command);
+  if (!isAbsolute(options.cwd) || relativeBinary) {
+    const message = `\n[spawn refused] relative path: cwd="${options.cwd}" command="${command}"; both must be absolute`;
+    return Promise.resolve({ exitCode: -1, timedOut: false, output: message, stderr: message });
+  }
   return new Promise((resolve) => {
     let output = "";
     let stderr = "";

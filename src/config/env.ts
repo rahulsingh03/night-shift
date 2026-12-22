@@ -4,6 +4,18 @@
  * an environment variable or a documented, named default.
  */
 
+import { isAbsolute, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+/**
+ * Night Shift's own package root (the directory holding package.json). This file lives at
+ * src/config/env.ts (dev, via tsx) or dist/config/env.js (built), so two levels up is the root in
+ * both cases. Every relative path setting resolves against this, never against process.cwd() or a
+ * child process's cwd: a relative path handed to a worker that later spawns with a different cwd is
+ * exactly how run-20261221-204501's Hunter looked for .work/hunter/backend/.work/hunter/backend/...
+ */
+export const NIGHTSHIFT_PACKAGE_ROOT = fileURLToPath(new URL("../../", import.meta.url)).replace(/\/$/, "");
+
 export interface NightShiftConfig {
   /** Provider-prefixed model id, e.g. "openai:gpt-4o-mini". Required outside --fake-model runs. */
   readonly omegaModel: string | undefined;
@@ -44,12 +56,14 @@ export interface NightShiftConfig {
   /** Host Night Shift's own test runs use to reach the target's Redis. Unused by non-Laravel adapters. */
   readonly redisHost: string;
   readonly redisPort: number;
-  /** Path to the SQLite file backing the QueueStore. */
+  /** Absolute path to the SQLite file backing the QueueStore (resolved against nightShiftRoot). */
   readonly queueDbPath: string;
-  /** Directory holding runs/<run-id>/events.jsonl. */
+  /** Absolute directory holding runs/<run-id>/events.jsonl (resolved against nightShiftRoot). */
   readonly runsRoot: string;
-  /** Directory holding .work/hunter and .work/fixer. */
+  /** Absolute directory holding .work/hunter and .work/fixer (resolved against nightShiftRoot). */
   readonly workRoot: string;
+  /** Absolute Night Shift package root every relative path setting above was resolved against. */
+  readonly nightShiftRoot: string;
   /** True when the run must make no real model calls and spend nothing. */
   readonly fakeModel: boolean;
   /**
@@ -115,11 +129,22 @@ function readFlag(env: NodeJS.ProcessEnv, name: string): boolean {
   return raw === "1" || raw === "true";
 }
 
+/** Resolves a path setting to absolute against `root`; an already-absolute value is only normalized. */
+function toAbsolute(root: string, value: string): string {
+  return isAbsolute(value) ? resolve(value) : resolve(root, value);
+}
+
 /**
  * Load Night Shift's configuration from the given environment (defaults to process.env).
  * Throws NightShiftConfigError with a specific field name on a missing or invalid value.
+ * workRoot, runsRoot and queueDbPath are always returned absolute, resolved once here against
+ * `nightShiftRoot` (default {@link NIGHTSHIFT_PACKAGE_ROOT}), so every process -- supervisor and
+ * each worker -- derives byte-identical absolute paths no matter what its own cwd is.
  */
-export function loadConfig(env: NodeJS.ProcessEnv = process.env): NightShiftConfig {
+export function loadConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  nightShiftRoot: string = NIGHTSHIFT_PACKAGE_ROOT
+): NightShiftConfig {
   const fakeModel = readFlag(env, "NIGHTSHIFT_FAKE_MODEL");
   const omegaModel = env.OMEGA_MODEL?.trim() || undefined;
   if (!fakeModel && !omegaModel) {
@@ -130,7 +155,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): NightShiftConf
 
   return {
     omegaModel,
-    targetRepoPath: readRequired(env, "TARGET_REPO_PATH"),
+    // Absolute too: it is git's cwd for every worktree command. A relative value keeps its old
+    // meaning (relative to where the operator launched Night Shift) but is fixed once, here.
+    targetRepoPath: resolve(readRequired(env, "TARGET_REPO_PATH")),
     appSubdir: env.TARGET_APP_SUBDIR?.trim() || DEFAULT_APP_SUBDIR,
     targetAdapter: readTargetAdapter(env),
     targetTestCommand: env.TARGET_TEST_COMMAND?.trim() || undefined,
@@ -145,9 +172,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): NightShiftConf
     dbPort: readPositiveNumber(env, "NIGHTSHIFT_DB_PORT", DEFAULT_DB_PORT),
     redisHost: env.NIGHTSHIFT_REDIS_HOST?.trim() || DEFAULT_REDIS_HOST,
     redisPort: readPositiveNumber(env, "NIGHTSHIFT_REDIS_PORT", DEFAULT_REDIS_PORT),
-    queueDbPath: env.NIGHTSHIFT_QUEUE_DB_PATH?.trim() || DEFAULT_QUEUE_DB_PATH,
-    runsRoot: env.NIGHTSHIFT_RUNS_ROOT?.trim() || DEFAULT_RUNS_ROOT,
-    workRoot: env.NIGHTSHIFT_WORK_ROOT?.trim() || DEFAULT_WORK_ROOT,
+    queueDbPath: toAbsolute(nightShiftRoot, env.NIGHTSHIFT_QUEUE_DB_PATH?.trim() || DEFAULT_QUEUE_DB_PATH),
+    runsRoot: toAbsolute(nightShiftRoot, env.NIGHTSHIFT_RUNS_ROOT?.trim() || DEFAULT_RUNS_ROOT),
+    workRoot: toAbsolute(nightShiftRoot, env.NIGHTSHIFT_WORK_ROOT?.trim() || DEFAULT_WORK_ROOT),
+    nightShiftRoot,
     fakeModel,
     maxTokensPerTask: readPositiveNumber(env, "NIGHTSHIFT_MAX_TOKENS_PER_TASK", DEFAULT_MAX_TOKENS_PER_TASK),
   };

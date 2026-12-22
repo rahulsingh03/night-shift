@@ -86,6 +86,10 @@ export class PestAdapter implements TestFrameworkAdapter {
     return this.runner.run(options);
   }
 
+  describeCommand(options: RunTestsOptions): string {
+    return this.runner.describeCommand(options);
+  }
+
   checkAvailable(appPath: string): Promise<{ readonly ok: boolean; readonly detail: string }> {
     return this.runner.checkAvailable(appPath);
   }

@@ -5,7 +5,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "../config/env.js";
 import { EventLog } from "../events/EventLog.js";
-import { Supervisor, type WorkerRole } from "../supervisor/Supervisor.js";
+import { isFailedStopReason, Supervisor, type WorkerRole } from "../supervisor/Supervisor.js";
+import { checkWorkerContexts } from "../supervisor/workerContextCheck.js";
 import { createRun, generateRunId, loadRun, runExists } from "../supervisor/RunStore.js";
 import { selectConfiguredAdapter } from "../supervisor/buildContexts.js";
 import { SpendLedger } from "../supervisor/spendLedger.js";
@@ -86,6 +87,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   const handles = setupIsolatedWorkspaces({
     targetRepoPath: config.targetRepoPath,
     workRoot: config.workRoot,
+    nightShiftRoot: config.nightShiftRoot,
     baseCommit: record.baseCommit,
     dbPrefix: config.dbPrefix,
     cachePrefix: config.cachePrefix,
@@ -112,10 +114,16 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   // Before either worker starts: a fast "is the framework even runnable here" check per worktree
   // (e.g. "pest --version"), so a broken binary/cwd/PATH aborts the whole run with one clear
   // message instead of the Hunter discovering it one near-instant failed round at a time.
-  for (const handle of handles) {
-    const check = await adapter.checkAvailable(handle.appPath);
+  // It runs in the worker's own context: config rebuilt from the exact env each worker is spawned
+  // with, paths derived the way the worker derives them, so a supervisor/worker path mismatch (the
+  // relative-path ENOENT of run-20261221-204501) fails here instead of hiding behind a check that
+  // only ever saw the supervisor's own absolute paths.
+  const childEnv: NodeJS.ProcessEnv = { ...process.env, NIGHTSHIFT_RUN_ID: runId };
+  const expectedAppPaths = Object.fromEntries(handles.map((handle) => [handle.role, handle.appPath])) as Record<WorkerRole, string>;
+  const workerChecks = await checkWorkerContexts({ childEnv, runId, expectedAppPaths, nightShiftRoot: config.nightShiftRoot, adapter });
+  for (const check of workerChecks) {
     if (!check.ok) {
-      const detail = `role=${handle.role} appPath=${handle.appPath}: ${check.detail}`;
+      const detail = `role=${check.role} appPath=${check.workerAppPath}: ${check.detail}`;
       events.write({ agent: "supervisor", task: null, type: "startup_smoke_test_failed", detail });
       throw new Error(`Startup smoke test failed (${adapter.name} adapter): ${detail}`);
     }
@@ -149,7 +157,16 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 
   supervisor.start();
   await supervisor.waitUntilStopped();
-  console.log(`Night Shift run ${runId} stopped: ${supervisor.getStopReason() ?? "unknown"}`);
+  const stopReason = supervisor.getStopReason();
+  if (isFailedStopReason(stopReason)) {
+    process.stderr.write(
+      `\n*** Night Shift run ${runId} FAILED (${stopReason}): ${supervisor.getFailureDetail() ?? "no detail"} ***\n` +
+        `*** See runs/${runId}/events.jsonl for the worker_halted / infrastructure_failure events. ***\n\n`
+    );
+    process.exitCode = 1;
+    return;
+  }
+  console.log(`Night Shift run ${runId} stopped: ${stopReason ?? "unknown"}`);
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

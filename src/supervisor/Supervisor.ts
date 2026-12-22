@@ -40,7 +40,14 @@ const DEFAULT_MAX_CONSECUTIVE_CRASHES = 5;
 /** Grace period between SIGTERM and SIGKILL when stopping a worker that does not exit on its own. */
 const KILL_GRACE_MS = 5_000;
 
-export type StopReason = "deadline_reached" | "budget_exhausted" | "worker_exhausted" | "signal" | "manual";
+export type StopReason = "deadline_reached" | "budget_exhausted" | "worker_exhausted" | "worker_halted" | "signal" | "manual";
+
+/** Stop reasons that mean the run failed (a role is gone for good), not that it finished: exit non-zero. */
+export const FAILED_STOP_REASONS: readonly StopReason[] = ["worker_halted", "worker_exhausted"];
+
+export function isFailedStopReason(reason: StopReason | null): boolean {
+  return reason !== null && FAILED_STOP_REASONS.includes(reason);
+}
 
 interface RoleState {
   process: SupervisedProcess | null;
@@ -63,6 +70,7 @@ export class Supervisor {
   private stopping = false;
   private pollTimer: unknown = null;
   private stopReason: StopReason | null = null;
+  private failureDetail: string | null = null;
   private readonly clock: () => number;
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
   private readonly clearTimer: (handle: unknown) => void;
@@ -92,6 +100,19 @@ export class Supervisor {
 
   getStopReason(): StopReason | null {
     return this.stopReason;
+  }
+
+  /** Why the run failed (the run_failed event's detail), or null if it did not fail. */
+  getFailureDetail(): string | null {
+    return this.failureDetail;
+  }
+
+  /** Logs run_failed with the reason, then stops every remaining worker. */
+  private failRun(reason: StopReason, detail: string): void {
+    if (this.stopping) return;
+    this.failureDetail = detail;
+    this.options.events.write({ agent: "supervisor", task: null, type: "run_failed", detail: `reason=${reason} ${detail}` });
+    this.stop(reason);
   }
 
   /** Checks deadline and budget right now, without waiting for the next poll tick. Exposed for tests. */
@@ -136,12 +157,16 @@ export class Supervisor {
       if (code === WORKER_HALTED_EXIT_CODE) {
         // The worker itself already logged why (a "worker_halted" event, in its own agent's log
         // lines): it gave up deliberately and must never be restarted, unlike an ordinary crash.
+        // A run with one role permanently gone is not a degraded run but a failed one: carrying on
+        // with the other role idle (run-20261221-204501's Fixer heartbeated for 4.5 minutes with
+        // nothing to do) only hides the failure, so stop everything now.
         this.options.events.write({
           agent: "supervisor",
           task: null,
           type: "worker_not_restarted",
           detail: `role=${role} halted deliberately; will not be restarted`,
         });
+        this.failRun("worker_halted", `role=${role} halted permanently (exit ${WORKER_HALTED_EXIT_CODE}); see its worker_halted event`);
         return;
       }
 
@@ -160,7 +185,7 @@ export class Supervisor {
           type: "worker_exhausted",
           detail: `role=${role} gave up after ${state.consecutiveCrashes} consecutive crashes`,
         });
-        this.stop("worker_exhausted");
+        this.failRun("worker_exhausted", `role=${role} crashed ${state.consecutiveCrashes} times in a row`);
         return;
       }
 
