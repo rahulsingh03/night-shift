@@ -25,9 +25,17 @@ export function fixBranchName(testId: string): string {
   return `nightshift/fix-${slugify(testId)}`;
 }
 
-/** Creates and checks out a new branch in the Fixer's worktree, from its current HEAD. */
+/**
+ * Creates and checks out a new branch in the Fixer's worktree, from its current HEAD. A branch left
+ * by an attempt that was cut off (no commit of its own yet) is reused; one holding commits is
+ * somebody's fix, so git's "already exists" error stands.
+ */
 export function createFixBranch(worktreePath: string, testId: string): string {
   const branch = fixBranchName(testId);
+  if (branchExists(worktreePath, branch) && runGit(["rev-parse", branch], worktreePath) === runGit(["rev-parse", "HEAD"], worktreePath)) {
+    runGit(["checkout", branch], worktreePath);
+    return branch;
+  }
   runGit(["checkout", "-b", branch], worktreePath);
   return branch;
 }

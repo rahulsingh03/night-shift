@@ -21,6 +21,7 @@ const HUMAN_EVENT_TYPES: ReadonlySet<string> = new Set([
   // crashes and restarts
   "worker_crashed",
   "worker_halted",
+  "worker_orphaned",
   "worker_restarted",
   // the run itself
   "run_started",

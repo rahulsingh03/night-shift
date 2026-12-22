@@ -38,6 +38,25 @@ export function redactSecrets(text: string, env: Readonly<Record<string, string>
   return result;
 }
 
+/** Pids of the commands running right now; each leads its own process group. */
+const runningChildren = new Set<number>();
+
+/** Kills a command and everything it started (Pest's forked test processes, a shell's children). */
+function killGroup(pid: number): void {
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    // already gone
+  }
+}
+
+/** Kills every command still running, for a process about to exit. Returns their pids. */
+export function killRunningChildren(): number[] {
+  const pids = [...runningChildren];
+  for (const pid of pids) killGroup(pid);
+  return pids;
+}
+
 /**
  * Runs one command with a hard timeout (SIGKILL on expiry, per the brief's "a timeout on every
  * external command" rule), collecting combined stdout+stderr. Shared by every test-framework
@@ -63,18 +82,22 @@ export function spawnWithTimeout(command: string, args: readonly string[], optio
 
     const child = spawn(command, args, {
       cwd: options.cwd,
+      detached: true, // its own process group, so killGroup reaches whatever it starts
       ...(options.shell ? { shell: true } : {}),
       ...(options.env ? { env: { ...options.env } } : {}),
     });
+    const { pid } = child;
+    if (pid !== undefined) runningChildren.add(pid);
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGKILL");
+      if (pid !== undefined) killGroup(pid);
     }, options.timeoutMs);
     timer.unref();
 
     const settle = (result: SpawnResult): void => {
       if (settled) return;
       settled = true;
+      if (pid !== undefined) runningChildren.delete(pid);
       clearTimeout(timer);
       resolve({
         ...result,

@@ -3,6 +3,7 @@ import { loadConfig } from "../config/env.js";
 import { runHuntLoop } from "../hunter/huntLoop.js";
 import { isPastDeadline, loadRun } from "../supervisor/RunStore.js";
 import { buildHunterResources } from "../supervisor/buildContexts.js";
+import { guardWorker } from "../supervisor/workerGuard.js";
 import { WORKER_HALTED_EXIT_CODE, WorkerHaltedError } from "../supervisor/workerHalt.js";
 
 /**
@@ -26,9 +27,12 @@ async function main(): Promise<void> {
   resources.events.startHeartbeat();
   resources.context.soak?.start();
 
+  const guard = guardWorker({ role: "hunter", events: resources.events });
+
   let stopRequested = false;
   const requestStop = (signal: string): void => {
     stopRequested = true;
+    guard.exitWithinGrace();
     resources.events.write({ agent: "hunter", task: null, type: "stop_requested", detail: signal });
   };
   process.once("SIGTERM", () => requestStop("SIGTERM"));

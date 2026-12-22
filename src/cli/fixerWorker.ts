@@ -3,6 +3,7 @@ import { loadConfig } from "../config/env.js";
 import { runFixLoop } from "../fixer/fixLoop.js";
 import { isPastDeadline, loadRun } from "../supervisor/RunStore.js";
 import { buildFixerResources } from "../supervisor/buildContexts.js";
+import { guardWorker } from "../supervisor/workerGuard.js";
 
 /**
  * The Fixer worker process. Spawned by the supervisor with NIGHTSHIFT_RUN_ID set; every other
@@ -23,9 +24,13 @@ async function main(): Promise<void> {
   const resources = buildFixerResources(config, runId, record.baseCommit);
   resources.events.startHeartbeat();
 
+  const { queue, workerId } = resources.context;
+  const guard = guardWorker({ role: "fixer", events: resources.events, release: () => queue.releaseHeldBy(workerId) });
+
   let stopRequested = false;
   const requestStop = (signal: string): void => {
     stopRequested = true;
+    guard.exitWithinGrace();
     resources.events.write({ agent: "fixer", task: null, type: "stop_requested", detail: signal });
   };
   process.once("SIGTERM", () => requestStop("SIGTERM"));

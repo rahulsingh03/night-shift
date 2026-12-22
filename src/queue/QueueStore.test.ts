@@ -212,6 +212,20 @@ describe("QueueStore", () => {
     });
   });
 
+  it("releaseHeldBy gives back only the tasks that worker holds, without using their attempt", () => {
+    for (const id of ["t1", "t2"]) {
+      store.registerCandidate(id);
+      store.confirmFlaky(id, { flakeRate: 0.2, category: "time", notes: "n" });
+    }
+    const mine = store.claimForFixing("fixer-1", 30_000)!;
+    const other = store.claimForFixing("fixer-2", 30_000)!;
+
+    store.releaseHeldBy("fixer-1");
+
+    expect(store.getById(mine.id)).toMatchObject({ state: "confirmed_flaky", claimedBy: null, attempts: 0 });
+    expect(store.getById(other.id)).toMatchObject({ state: "fixing", claimedBy: "fixer-2", attempts: 1 });
+  });
+
   it("listKnownFlaky: confirmed_flaky, needs_human and order_dependent tests only", () => {
     const ids = ["broken", "candidate", "fixed", "human", "ordered", "queued", "unstable"];
     for (const id of ids) store.registerCandidate(id);

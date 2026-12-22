@@ -308,6 +308,13 @@ export class QueueStore {
     return this.transitionById(id, "fixing", "confirmed_flaky", workerId, { attempts });
   }
 
+  /** Gives back every task this worker holds, attempts included: it is about to exit in the middle of one. */
+  releaseHeldBy(workerId: string): void {
+    for (const task of this.listByState("fixing")) {
+      if (task.claimedBy === workerId) this.returnToQueueKeepingAttempt(task.id, workerId);
+    }
+  }
+
   /** Tests whose own failures say nothing about another test's fix: confirmed_flaky, order_dependent or needs_human. */
   listKnownFlaky(): string[] {
     const rows = this.get(

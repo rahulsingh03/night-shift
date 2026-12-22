@@ -3,8 +3,8 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { loadConfig, redactedConfigSummary } from "../config/env.js";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { loadConfig, redactedConfigSummary, type NightShiftConfig } from "../config/env.js";
 import { REPORT_ROLES, writeMorningReport } from "../report/morningReport.js";
 import { loadRepoDotenv } from "../config/loadDotenv.js";
 import { firstLines } from "../events/errorText.js";
@@ -16,6 +16,8 @@ import { roleEnv } from "../workspace/roleEnv.js";
 import { worktreeEnv } from "../workspace/isolation.js";
 import { createRun, generateRunId, loadRun, resumeRun, runExists, type ResumedRun } from "../supervisor/RunStore.js";
 import { selectConfiguredAdapter } from "../supervisor/buildContexts.js";
+import { RunLock } from "../supervisor/runLock.js";
+import { SUPERVISOR_PID_ENV } from "../supervisor/workerGuard.js";
 import { SpendLedger } from "../supervisor/spendLedger.js";
 import { runPathsFor } from "../supervisor/paths.js";
 import { redactSecrets } from "../testrunner/spawnWithTimeout.js";
@@ -34,7 +36,9 @@ const WORKER_SCRIPTS: Record<WorkerRole, string> = {
   hunter: join(HERE, `hunterWorker.${WORKER_EXTENSION}`),
   fixer: join(HERE, `fixerWorker.${WORKER_EXTENSION}`),
 };
-const TSX_CLI_PATH = RUNNING_FROM_TS ? createRequire(import.meta.url).resolve("tsx/cli") : null;
+// tsx's loader, not its CLI: the CLI runs the script in a further child process, which would then be
+// the worker's parent, survive the supervisor, and be the only one to receive the supervisor's SIGKILL.
+const TSX_ARGS = RUNNING_FROM_TS ? ["--import", pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href] : [];
 
 /** The end-of-run message for a failed run: why it stopped and the last error, without opening a log. */
 export function failureBanner(runId: string, stopReason: string | null, reason: string | null, lastError: string | null): string {
@@ -65,7 +69,7 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
  * given, since a flag the operator just typed should win over whatever the shell happened to have
  * set). Resolves or creates the run record, sets up (or reuses) Hunter's and Fixer's isolated
  * worktrees, then starts the supervisor, which spawns each role as its own OS process and enforces
- * the deadline and spend cap.
+ * the deadline and spend cap. Refuses to resume a run whose previous supervisor or workers are alive.
  */
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
   const args = parseArgs(argv);
@@ -73,13 +77,11 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   const config = loadConfig();
 
   let runId: string;
-  let resumed: ResumedRun | null = null;
   if (args.resumeRunId) {
     runId = args.resumeRunId;
     if (!runExists(config.runsRoot, runId)) {
       throw new Error(`--resume ${runId}: no such run in ${config.runsRoot}.`);
     }
-    resumed = resumeRun(config.runsRoot, runId);
   } else {
     runId = generateRunId();
     const baseCommit = resolvePinnedCommit(config.targetRepoPath);
@@ -93,6 +95,16 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     });
   }
 
+  const lock = RunLock.acquire(join(config.runsRoot, runId), runId); // before resumeRun changes run.json
+  try {
+    await runSession(config, runId, args.resumeRunId ? resumeRun(config.runsRoot, runId) : null, lock);
+  } finally {
+    lock.release();
+  }
+}
+
+/** One session of a run, from its start or resume until it stops and every worker has exited. */
+async function runSession(config: NightShiftConfig, runId: string, resumed: ResumedRun | null, lock: RunLock): Promise<void> {
   const record = loadRun(config.runsRoot, runId);
   const adapter = selectConfiguredAdapter(config);
   const events = EventLog.forRun(runId, "supervisor", { runsRoot: config.runsRoot });
@@ -199,6 +211,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     events.write({ agent: "supervisor", task: null, type: "db_canary_passed", detail: `role=${handle.role} ${canary.detail}` });
   }
 
+  const workerExits: Promise<void>[] = [];
   const supervisor = new Supervisor({
     runsRoot: config.runsRoot,
     runId,
@@ -206,12 +219,14 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     events,
     loadRunRecord: () => loadRun(config.runsRoot, runId),
     spawn: (role) => {
-      const args = TSX_CLI_PATH ? [TSX_CLI_PATH, WORKER_SCRIPTS[role]] : [WORKER_SCRIPTS[role]];
       // stderr is piped (and still echoed) so the supervisor can log a crash's last error message.
-      const child = spawn(process.execPath, args, {
-        env: { ...process.env, NIGHTSHIFT_RUN_ID: runId },
-        stdio: ["inherit", "inherit", "pipe"],
+      // The IPC channel carries no messages: it closing tells the worker this process is gone.
+      const child = spawn(process.execPath, [...TSX_ARGS, WORKER_SCRIPTS[role]], {
+        env: { ...process.env, NIGHTSHIFT_RUN_ID: runId, [SUPERVISOR_PID_ENV]: String(process.pid) },
+        stdio: ["inherit", "inherit", "pipe", "ipc"],
       });
+      if (child.pid !== undefined) lock.setWorker(role, child.pid);
+      workerExits.push(new Promise((resolve) => child.once("exit", () => resolve())));
       child.stderr?.on("data", (chunk: Buffer) => process.stderr.write(chunk));
       return child;
     },
@@ -229,6 +244,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 
   supervisor.start();
   await supervisor.waitUntilStopped();
+  await Promise.all(workerExits); // bounded: a worker still busy gets SIGKILL after the grace period
   const report = writeMorningReport(config.runsRoot, runId);
   const health = REPORT_ROLES.map((role) => `${role}: ${report.workers[role].crashes} crashes, ${report.workers[role].restarts} restarts`);
   console.log(`Morning report: runs/${runId}/morning-report.md (${health.join("; ")})`);

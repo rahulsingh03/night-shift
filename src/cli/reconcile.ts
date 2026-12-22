@@ -105,7 +105,9 @@ async function main(): Promise<void> {
     return;
   }
   const events = readEvents(eventsPath);
-  const resumedAt = firstEventAfter(events, killAt) ?? new Date().toISOString();
+  // Not simply the first event: the killed session's own last events (worker_orphaned) can land just after the kill.
+  const resumes = events.filter((event) => event.type === "run_resumed");
+  const resumedAt = firstEventAfter(resumes, killAt) ?? new Date().toISOString();
 
   const queue = new QueueStore(join(config.runsRoot, runId, "queue.sqlite"));
   try {

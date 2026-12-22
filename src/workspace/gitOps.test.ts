@@ -78,6 +78,21 @@ describe("git ops against a real fixture repo", () => {
     expect(git(["branch", "--show-current"], repoPath)).toBe(branch);
   });
 
+  it("reuses a fix branch left by a cut-off attempt, but never one that holds a commit", () => {
+    const base = git(["rev-parse", "HEAD"], repoPath);
+    const branch = createFixBranch(repoPath, "Foo::bar");
+    checkoutDetached(repoPath, base);
+    expect(createFixBranch(repoPath, "Foo::bar")).toBe(branch);
+    expect(git(["branch", "--show-current"], repoPath)).toBe(branch);
+
+    writeFileSync(join(repoPath, "App.php"), "<?php // a finished fix\n", "utf8");
+    commitAll(repoPath, "fix");
+    const fix = git(["rev-parse", "HEAD"], repoPath);
+    checkoutDetached(repoPath, base);
+    expect(() => createFixBranch(repoPath, "Foo::bar")).toThrow(/already exists/);
+    expect(git(["rev-parse", branch], repoPath)).toBe(fix);
+  });
+
   it("reads a file's content as of a commit, unaffected by later working-tree edits", () => {
     const commit = git(["rev-parse", "HEAD"], repoPath);
     writeFileSync(join(repoPath, "App.php"), "<?php // edited\n", "utf8");

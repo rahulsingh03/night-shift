@@ -1,8 +1,11 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { NightShiftEvent } from "../events/EventLog.js";
+import { readEventLines } from "../events/readEvents.js";
+import { RunLock } from "../supervisor/runLock.js";
 import { loadRun } from "../supervisor/RunStore.js";
 import { failureBanner, main } from "./nightshift.js";
 
@@ -32,6 +35,7 @@ function createFixtureTargetRepo(root: string, subdir = "backend", repoName = "f
     pestPath,
     [
       "#!/usr/bin/env node",
+      'import { spawn } from "node:child_process";',
       'import { writeFileSync } from "node:fs";',
       "const args = process.argv.slice(2);",
       // The startup smoke test calls "<binary> --version"; a dedicated env var lets a test force it
@@ -39,6 +43,12 @@ function createFixtureTargetRepo(root: string, subdir = "backend", repoName = "f
       'if (args.includes("--version")) {',
       '  console.log("Fixture Pest 1.0.0");',
       '  process.exit(Number(process.env.NIGHTSHIFT_TEST_VERSION_EXIT ?? "0"));',
+      "}",
+      // Hangs with a child of its own, like a test that forks, and reports both pids.
+      "if (process.env.NIGHTSHIFT_TEST_HANG_PIDS) {",
+      '  const child = spawn("sleep", ["300"]);',
+      "  writeFileSync(process.env.NIGHTSHIFT_TEST_HANG_PIDS, `${process.pid} ${child.pid}\\n`, 'utf8');",
+      "  await new Promise(() => setInterval(() => {}, 1000));",
       "}",
       'const junitIdx = args.indexOf("--log-junit");',
       'writeFileSync(args[junitIdx + 1], \'<testsuite><testcase name="t" class="FooTest"/></testsuite>\', "utf8");',
@@ -97,6 +107,7 @@ describe("nightshift main (real child processes, --fake-model)", () => {
       else process.env[key] = savedEnv[key];
     }
     delete process.env.NIGHTSHIFT_TEST_VERSION_EXIT;
+    delete process.env.NIGHTSHIFT_TEST_HANG_PIDS;
     rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
   });
 
@@ -206,6 +217,91 @@ describe("nightshift main (real child processes, --fake-model)", () => {
     },
     60_000
   );
+
+  describe("with a supervisor in its own process, while a test is running", () => {
+    let supervisor: ChildProcess;
+    let runsRoot: string;
+    let runId: string;
+    let workerPids: number[];
+    let testPids: number[];
+
+    const isAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const waitFor = async (what: string, condition: () => boolean, timeoutMs: number): Promise<void> => {
+      const until = Date.now() + timeoutMs;
+      while (!condition()) {
+        if (Date.now() > until) throw new Error(`timed out waiting for ${what}`);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    };
+    const runEvents = (): NightShiftEvent[] => readEventLines(join(runsRoot, runId, "events.jsonl"));
+    const ofType = (type: string): NightShiftEvent[] => runEvents().filter((e) => e.type === type);
+
+    beforeEach(async () => {
+      runsRoot = join(root, "runs");
+      const pidsPath = join(root, "hanging-test-pids");
+      process.env.TARGET_REPO_PATH = targetRepoPath;
+      process.env.RUN_HOURS = "1";
+      process.env.MAX_USD = "100";
+      process.env.TARGET_APP_SUBDIR = "backend";
+      process.env.NIGHTSHIFT_RUNS_ROOT = runsRoot;
+      process.env.NIGHTSHIFT_WORK_ROOT = join(root, ".work");
+      process.env.NIGHTSHIFT_QUEUE_DB_PATH = join(root, "state.sqlite");
+      process.env.NIGHTSHIFT_TEST_HANG_PIDS = pidsPath;
+      workerPids = [];
+      testPids = [];
+
+      // main() directly, not the CLI file, so the developer's own .env is not read
+      const cli = new URL("./nightshift.ts", import.meta.url).href;
+      const script = `import { main } from ${JSON.stringify(cli)}; await main(["--fake-model"]);`;
+      supervisor = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], { stdio: "ignore" });
+
+      await waitFor("the hanging test", () => existsSync(pidsPath) && readFileSync(pidsPath, "utf8").endsWith("\n"), 30_000);
+      testPids = readFileSync(pidsPath, "utf8").trim().split(" ").map(Number);
+      runId = listRuns(runsRoot)[0]!;
+      await waitFor("both workers", () => ofType("worker_ready").length === 2, 30_000);
+      workerPids = ofType("worker_started").map((e) => Number(/pid=(\d+)/.exec(e.detail)![1]));
+    }, 60_000);
+
+    afterEach(() => {
+      for (const pid of [supervisor.pid!, ...workerPids, ...testPids]) if (isAlive(pid)) process.kill(pid, "SIGKILL");
+    });
+
+    it("SIGKILL on the supervisor: workers and their test processes exit within 10s; --resume is refused only until then", async () => {
+      const everyone = [...workerPids, ...testPids];
+      expect(everyone).toHaveLength(4);
+      expect(everyone.every(isAlive)).toBe(true);
+
+      const refusal: unknown = await main(["--resume", runId, "--fake-model"]).catch((error: unknown) => error);
+      expect(String(refusal)).toContain(`supervisor pid ${supervisor.pid}`);
+      for (const pid of workerPids) expect(String(refusal)).toContain(`pid ${pid}`);
+      expect(ofType("run_resumed")).toEqual([]); // refused before touching the run
+
+      supervisor.kill("SIGKILL");
+      await waitFor("workers and tests to exit", () => !everyone.some(isAlive), 10_000);
+
+      const orphaned = ofType("worker_orphaned");
+      expect(orphaned.map((e) => e.agent).sort((a, b) => a.localeCompare(b))).toEqual(["fixer", "hunter"]);
+      expect(orphaned.find((e) => e.agent === "hunter")!.detail).toContain(`killedTestPids=${testPids[0]}`);
+      expect(() => RunLock.acquire(join(runsRoot, runId), runId).release()).not.toThrow(); // the leftover lock is stale
+    }, 30_000);
+
+    it("SIGTERM on the supervisor: it waits for the busy workers, leaving no worker, test process or lock behind", async () => {
+      const exited = new Promise((resolve) => supervisor.once("exit", resolve));
+      supervisor.kill("SIGTERM");
+      await exited;
+      expect([...workerPids, ...testPids].filter(isAlive)).toEqual([]);
+      expect(ofType("worker_orphaned")).toEqual([]);
+      expect(existsSync(join(runsRoot, runId, "run.lock"))).toBe(false);
+      expect(loadRun(runsRoot, runId)).toMatchObject({ status: "stopped", stopReason: "signal" });
+    }, 30_000);
+  });
 
   it(
     "TARGET_APP_SUBDIR threads through real worker processes to a non-default app directory, " +
