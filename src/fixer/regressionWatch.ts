@@ -1,3 +1,4 @@
+import { errorTextIn, firstLines } from "../events/errorText.js";
 import type { TaskRecord } from "../queue/types.js";
 import type { InfrastructureFailureKind } from "../testrunner/infrastructureFailure.js";
 import { loadCachedBaseline } from "../verifier/baseline.js";
@@ -108,7 +109,8 @@ function conclude(ctx: FixerContext, task: TaskRecord, verdict: VerifierResult):
 
   const detail = `fix on ${fixBranchName(testId)} no longer holds: ${counts} ${verdict.reason ?? ""}: ${verdict.detail ?? "no detail"}`;
   ctx.queue.markRegressed(testId, detail);
-  ctx.events.write({ agent: "fixer", task: testId, type: "regression_detected", detail });
-  ctx.events.write({ agent: "fixer", task: testId, type: "needs_human", detail }); // reconcile expects one per needs_human task
+  const detected = ctx.events.write({ agent: "fixer", task: testId, type: "regression_detected", detail: firstLines(detail) });
+  // reconcile expects a needs_human event for every needs_human task
+  ctx.events.write({ agent: "fixer", task: testId, type: "needs_human", detail: `fix no longer holds; ${errorTextIn(detected)}` });
   return { outcome: "regressed", testId, detail };
 }

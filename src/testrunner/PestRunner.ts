@@ -70,9 +70,9 @@ export class PestRunner {
     return { ok: false, detail: `"${binary} --version" in ${cwd} exited ${exitCode}: ${truncateOutput(output, 500)}` };
   }
 
-  /** The command run() would execute, with the per-call temp junit path shown as a placeholder. */
-  describeCommand(options: RunTestsOptions): string {
-    return `${this.resolveBinary(options.cwd)} ${this.buildArgs(options, "<junit.xml>").join(" ")}`;
+  /** The command run() executes; full-suite rounds add the seed part, isolated ones the filter part. */
+  describeTemplate(cwd: string): string {
+    return `${this.resolveBinary(cwd)} ${this.buildArgs({ cwd }, "<junit.xml>").join(" ")} [--order-by=random --random-order-seed=<seed>] [--filter=<test>]`;
   }
 
   private resolveBinary(cwd: string): string {

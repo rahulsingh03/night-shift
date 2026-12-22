@@ -28,7 +28,7 @@ describe("soak phase", () => {
     tallies = new HunterTallyStore(join(dir, "tallies.sqlite"));
     eventsPath = join(dir, "events.jsonl");
     logPath = join(dir, "night-shift.log");
-    events = new EventLog(eventsPath, "hunter", { clock: () => new Date(now) });
+    events = new EventLog(eventsPath, "hunter", { clock: () => new Date(now), humanLog: { path: logPath, runId: "run-1" } });
   });
 
   afterEach(() => {
@@ -38,7 +38,7 @@ describe("soak phase", () => {
   });
 
   function monitor(quietRounds: number): SoakMonitor {
-    return new SoakMonitor({ queue, tallies, events, eventsPath, logPath, runId: "run-1", quietRounds, clock: () => now });
+    return new SoakMonitor({ queue, tallies, events, eventsPath, quietRounds, clock: () => now });
   }
 
   function logged(type: string): NightShiftEvent[] {
@@ -82,33 +82,53 @@ describe("soak phase", () => {
       events.write({ agent: "hunter", task, type: "flake_classified", detail: "verdict=flaky afterReset passed=9 failed=1" });
     }
     round(1);
-    round(2);
-    round(2); // the same seed again is a round, but not a distinct seed
     appendFileSync(eventsPath, '{"timestamp":"cut sho\n', "utf8"); // a line lost to a kill -9
 
     const soak = monitor(1);
     now += 10 * MINUTE;
+    round(2);
+    round(2); // the same seed again is a round, but not a distinct seed
+    events.write({ agent: "hunter", task: "FooTest::fails", type: "round_finished", detail: "mode=isolated result=passed" });
+    events.write({ agent: "hunter", task: null, type: "cycle_finished", detail: "cycle=1 isolatedReruns=1" });
     soak.cycleFinished();
-    now += 15 * MINUTE - 1;
+    now += 5 * MINUTE - 1;
     soak.tick();
-    expect(logged("soak_status")).toHaveLength(0);
+    expect(logged("status")).toHaveLength(0);
     now += 1;
     soak.tick();
     soak.tick(); // not due again yet
 
-    const [status, ...more] = logged("soak_status");
+    const [status, ...more] = logged("status");
     expect(more).toHaveLength(0);
     expect(status!.detail).toBe(
-      "rounds=3 distinctSeeds=2 candidates=2 candidatesWithFailures=1 confirmedFlaky=2 fixed=1 needs_human=1 " +
-        "sinceLastFinding=25m: nothing new found in the last 15 min"
+      "phase=soak last 15m: rounds=3 cycles=1 newFindings=0 sinceLastFinding=15m (nothing new found); " +
+        "whole run: fullSuiteRounds=3 distinctSeeds=2 candidates=2 candidatesWithFailures=1 confirmedFlaky=2 fixed=1 needs_human=1"
     );
-    expect(readFileSync(logPath, "utf8")).toContain(`run=run-1 soak_status ${status!.detail}`);
+    const humanLog = readFileSync(logPath, "utf8");
+    expect(humanLog).toContain(`run=run-1 status ${status!.detail}`);
+    expect(humanLog).not.toContain("round_finished");
 
     now += 5 * MINUTE;
     events.write({ agent: "fixer", task: "FooTest::flaky", type: "regression_detected", detail: "d" });
     now += 10 * MINUTE;
     soak.tick();
-    expect(logged("soak_status")[1]!.detail).toContain("sinceLastFinding=10m: 1 new finding(s) in the last 15 min");
+    expect(logged("status")[1]!.detail).toContain("rounds=0 cycles=0 newFindings=1 sinceLastFinding=10m;");
+  });
+
+  it("also reports while hunting, and a restarted worker keeps the running 15-minute window", () => {
+    events.write({ agent: "supervisor", task: null, type: "run_started", detail: "runId=run-1" });
+    now += 14 * MINUTE;
+    const restarted = monitor(10);
+    restarted.tick();
+    expect(logged("status")).toHaveLength(0);
+    now += MINUTE;
+    restarted.tick();
+    expect(logged("status")).toHaveLength(1);
+    expect(logged("status")[0]!.detail).toContain("phase=hunting last 15m:");
+
+    now += 14 * MINUTE;
+    monitor(10).tick(); // restarted again: counts from the last status
+    expect(logged("status")).toHaveLength(1);
   });
 
   it("reports that there was no finding at all rather than inventing a time", () => {
@@ -116,9 +136,8 @@ describe("soak phase", () => {
     soak.cycleFinished();
     now += 15 * MINUTE;
     soak.tick();
-    const [status] = logged("soak_status");
-    expect(status!.detail).toContain("rounds=0 distinctSeeds=0");
-    expect(status!.detail).toContain("sinceLastFinding=no finding this run: nothing new found");
+    const [status] = logged("status");
+    expect(status!.detail).toContain("rounds=0 cycles=0 newFindings=0 sinceLastFinding=no finding this run (nothing new found)");
   });
 
   it("the Hunter keeps running real rounds with a new seed each while soaking, tagged phase=soak", async () => {

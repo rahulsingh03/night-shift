@@ -147,6 +147,10 @@ export class PytestAdapter implements TestFrameworkAdapter {
     return { ok: false, detail: `"${binary} --version" in ${appPath} exited ${exitCode}: ${truncateOutput(output, 500)}` };
   }
 
+  describeTemplate(_cwd: string): string {
+    return `${this.resolveBinary()} --junitxml=<junit.xml> [-p randomly --randomly-seed=<seed>] [-k <test>]`;
+  }
+
   private resolveBinary(): string {
     return this.options.pytestBinary ?? DEFAULT_PYTEST_BINARY;
   }

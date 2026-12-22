@@ -1,5 +1,6 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { appendHumanLog, humanLogPath, isHumanEvent } from "./humanLog.js";
 
 /** Every event written to the run log carries these fields; `detail` stays short (see M1 rules). */
 export interface NightShiftEvent {
@@ -17,6 +18,8 @@ export interface EventLogOptions {
   readonly clock?: () => Date;
   /** Heartbeat period in ms. Defaults to 60s, per the brief. */
   readonly heartbeatMs?: number;
+  /** Also mirror the events worth a person's attention (see humanLog.ts) to this file. Set by forRun. */
+  readonly humanLog?: { readonly path: string; readonly runId: string };
 }
 
 const DEFAULT_HEARTBEAT_MS = 60_000;
@@ -32,6 +35,7 @@ export class EventLog {
   private readonly clock: () => Date;
   private readonly heartbeatMs: number;
   private readonly agent: string;
+  private readonly humanLog: EventLogOptions["humanLog"];
   private timer: NodeJS.Timeout | null = null;
 
   constructor(path: string, agent: string, options: EventLogOptions = {}) {
@@ -39,13 +43,14 @@ export class EventLog {
     this.agent = agent;
     this.clock = options.clock ?? (() => new Date());
     this.heartbeatMs = options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
+    this.humanLog = options.humanLog;
     mkdirSync(dirname(path), { recursive: true });
   }
 
-  /** The standard location from the brief: <runsRoot>/<runId>/events.jsonl, runsRoot defaulting to "runs". */
+  /** The standard location from the brief: <runsRoot>/<runId>/events.jsonl, runsRoot defaulting to "runs"; mirrors to <runsRoot>/night-shift.log. */
   static forRun(runId: string, agent: string, options: EventLogOptions & { runsRoot?: string } = {}): EventLog {
     const { runsRoot = "runs", ...rest } = options;
-    return new EventLog(join(runsRoot, runId, "events.jsonl"), agent, rest);
+    return new EventLog(join(runsRoot, runId, "events.jsonl"), agent, { humanLog: { path: humanLogPath(runsRoot), runId }, ...rest });
   }
 
   /** Starts the 60s heartbeat timer. Call once per process; stop() must be called before exit. */
@@ -70,6 +75,7 @@ export class EventLog {
         : event.detail;
     const full: NightShiftEvent = { timestamp: this.clock().toISOString(), ...event, detail };
     appendFileSync(this.path, `${JSON.stringify(full)}\n`, "utf8");
+    if (this.humanLog && isHumanEvent(full)) appendHumanLog(this.humanLog.path, this.humanLog.runId, full);
     return full;
   }
 }

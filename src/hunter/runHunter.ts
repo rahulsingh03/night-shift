@@ -32,19 +32,28 @@ export class InfrastructureFailureError extends Error {
   }
 }
 
+/** What was running: "mode=full_suite seed=1", "mode=isolated", ...; the test, if one, is the event's task. */
+interface RoundLabel {
+  readonly round: string;
+  readonly task: string | null;
+}
+
 /**
- * Logs the one event an infrastructure failure gets — command, cwd, exit code, and the last 20
- * lines of stderr only (never stdout, which can be large and is usually irrelevant to "why didn't
- * this even start") — then returns the error for the caller to throw. A single call site for both
- * runFullSuiteRound and runIsolatedRerun keeps that "logged once, with these exact fields" contract
- * in one place.
+ * Logs the one event an infrastructure failure gets — which round, cwd, exit code, and the tail of
+ * its output (the command itself is in the run's round_template event) — then returns the error for
+ * the caller to throw, so every kind of round logs it once and with the same fields.
  */
-function logInfrastructureFailure(ctx: HunterContext, result: TestRunResult, kind: InfrastructureFailureKind): InfrastructureFailureError {
+function logInfrastructureFailure(
+  ctx: HunterContext,
+  { round, task }: RoundLabel,
+  result: TestRunResult,
+  kind: InfrastructureFailureKind
+): InfrastructureFailureError {
   ctx.events.write({
     agent: "hunter",
-    task: null,
+    task,
     type: "infrastructure_failure",
-    detail: `kind=${kind} command=${result.command} cwd=${ctx.cwd} exit=${result.exitCode} cases=${result.cases.length} ${infrastructureEvidence(result, ctx.childEnv)}`,
+    detail: `kind=${kind} ${round} cwd=${ctx.cwd} exit=${result.exitCode} cases=${result.cases.length} ${infrastructureEvidence(result, ctx.childEnv)}`,
   });
   return new InfrastructureFailureError(
     `test runner failed (${kind}): exit=${result.exitCode} cases=${result.cases.length}`,
@@ -64,11 +73,6 @@ export interface HunterContext {
   readonly events: EventLog;
   readonly minRounds?: number;
   readonly timeoutMs?: number;
-  /**
-   * The per-role test database name Night Shift configured for this worktree (its .env.testing
-   * DB_DATABASE), logged on round_started. A name only -- never a username or password.
-   */
-  readonly configuredDbName?: string;
   /** The role's complete test-runner child env (workspace/roleEnv.ts); contains secrets, never logged. */
   readonly childEnv?: Readonly<Record<string, string>>;
   /**
@@ -91,20 +95,16 @@ export interface HunterContext {
 export const DEFAULT_CONFIRMATION_RUNS = 10;
 export const DEFAULT_ADAPTIVE_CONFIRMATION_RUNS = 50;
 
-/** Logs what a round is about to run: role, cwd, command and configured DB name. Never credentials. */
-function logRoundStarted(
-  ctx: HunterContext,
-  options: RunTestsOptions,
-  mode: "full_suite" | "isolated" | "confirmation",
-  task: string | null
-): void {
-  const command = ctx.runner.describeCommand?.(options) ?? "<adapter does not describe its command>";
-  ctx.events.write({
-    agent: "hunter",
-    task,
-    type: "round_started",
-    detail: `role=hunter mode=${mode} cwd=${ctx.cwd} command=${command} configuredDb=${ctx.configuredDbName ?? "unknown"}`,
-  });
+/** One event per completed round: its mode, seed and result, with the test (if one) as the event's task. */
+function logRound(ctx: HunterContext, { round, task }: RoundLabel, result: string): void {
+  ctx.events.write({ agent: "hunter", task, type: "round_finished", detail: `${round} result=${result}` });
+}
+
+function suiteResult(result: TestRunResult): string {
+  const statuses = result.cases.map((testCase) => normalizeStatus(testCase.status));
+  const count = (status: "passed" | "failed" | null): number => statuses.filter((s) => s === status).length;
+  const verdict = result.exitCode === 0 && count("failed") === 0 ? "passed" : "failed";
+  return `${verdict} passed=${count("passed")} failed=${count("failed")} skipped=${count(null)}`;
 }
 
 /**
@@ -241,20 +241,14 @@ export async function runFullSuiteRound(ctx: HunterContext, seed: number): Promi
     ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
     ...(ctx.childEnv ? { env: ctx.childEnv } : {}),
   };
-  logRoundStarted(ctx, runOptions, "full_suite", null);
-  const phase = ctx.soak?.isSoaking ? " phase=soak" : "";
-  const started = Date.now();
+  const label: RoundLabel = { round: `mode=full_suite seed=${seed}`, task: null };
+  const phase = ctx.soak?.isSoaking ? " phase=soak" : ""; // what the morning report counts soak rounds by
   const result = await ctx.runner.run(runOptions);
   const fullSuiteInfraKind = infrastructureFailureKind(result);
   if (fullSuiteInfraKind) {
-    throw logInfrastructureFailure(ctx, result, fullSuiteInfraKind);
+    throw logInfrastructureFailure(ctx, label, result, fullSuiteInfraKind);
   }
-  ctx.events.write({
-    agent: "hunter",
-    task: null,
-    type: "round_finished",
-    detail: `mode=full_suite seed=${seed} exit=${result.exitCode} cases=${result.cases.length} durationMs=${Date.now() - started}${phase}`,
-  });
+  logRound(ctx, label, `${suiteResult(result)}${phase}`);
 
   const outcomes = applyObservations(result.cases, ctx.queue, ctx.tallies, ctx.minRounds);
   for (const brokenId of outcomes.filter((o) => o.classification === "broken").map((o) => o.testId)) {
@@ -274,19 +268,14 @@ export async function runIsolatedRerun(ctx: HunterContext, testIdValue: string, 
     ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
     ...(ctx.childEnv ? { env: ctx.childEnv } : {}),
   };
-  logRoundStarted(ctx, runOptions, "isolated", testIdValue);
+  const label: RoundLabel = { round: "mode=isolated", task: testIdValue };
   const result = await ctx.runner.run(runOptions);
   const isolatedInfraKind = infrastructureFailureKind(result);
   if (isolatedInfraKind) {
-    throw logInfrastructureFailure(ctx, result, isolatedInfraKind);
+    throw logInfrastructureFailure(ctx, label, result, isolatedInfraKind);
   }
   const matching = result.cases.find((testCase) => buildTestId(testCase) === testIdValue);
-  ctx.events.write({
-    agent: "hunter",
-    task: testIdValue,
-    type: "round_finished",
-    detail: `mode=isolated status=${matching?.status ?? "not_found"}`,
-  });
+  logRound(ctx, label, matching?.status ?? "not_found");
   if (!matching) return null;
 
   const outcomes = applyObservations([matching], ctx.queue, ctx.tallies, ctx.minRounds);
@@ -357,7 +346,7 @@ function resetFailure(ctx: HunterContext, detail: string): InfrastructureFailure
     durationMs: 0,
     command: "role-state-reset",
   };
-  return logInfrastructureFailure(ctx, result, infrastructureFailureKind(result) ?? "runner");
+  return logInfrastructureFailure(ctx, { round: "mode=state_reset", task: null }, result, infrastructureFailureKind(result) ?? "runner");
 }
 
 interface RerunCounts {
@@ -374,11 +363,12 @@ async function rerunForConfirmation(ctx: HunterContext, testIdValue: string, cou
     ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
     ...(ctx.childEnv ? { env: ctx.childEnv } : {}),
   };
-  logRoundStarted(ctx, runOptions, "confirmation", testIdValue);
+  const label: RoundLabel = { round: "mode=confirmation", task: testIdValue };
   const result = await ctx.runner.run(runOptions);
   const infraKind = infrastructureFailureKind(result);
-  if (infraKind) throw logInfrastructureFailure(ctx, result, infraKind);
+  if (infraKind) throw logInfrastructureFailure(ctx, label, result, infraKind);
   const matching = result.cases.find((testCase) => buildTestId(testCase) === testIdValue);
+  logRound(ctx, label, matching?.status ?? "not_found");
   const status = matching ? normalizeStatus(matching.status) : null;
   if (status === "passed") return { ...counts, passed: counts.passed + 1 };
   if (status === null) return { ...counts, notRun: counts.notRun + 1 };

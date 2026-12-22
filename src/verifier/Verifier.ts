@@ -62,6 +62,7 @@ const MAX_LISTED_FAILURES = 10;
 
 function infrastructureResult(
   result: TestRunResult,
+  round: string,
   kind: InfrastructureFailureKind,
   counts: Pick<VerifierResult, "isolatedRuns" | "isolatedPasses" | "fullSuiteRuns" | "fullSuitePasses">,
   env: Readonly<Record<string, string>> | undefined
@@ -70,7 +71,7 @@ function infrastructureResult(
     ok: false,
     reason: "infrastructure_failure",
     infrastructureKind: kind,
-    detail: `${kind} failure: command=${result.command} exit=${result.exitCode} cases=${result.cases.length} ${infrastructureEvidence(result, env)}`,
+    detail: `${kind} failure: ${round} exit=${result.exitCode} cases=${result.cases.length} ${infrastructureEvidence(result, env)}`,
     ...counts,
   };
 }
@@ -126,6 +127,7 @@ export class Verifier {
       if (isolatedInfraKind) {
         return infrastructureResult(
           result,
+          `isolated run ${i + 1}/${isolatedTarget}`,
           isolatedInfraKind,
           { isolatedRuns: i + 1, isolatedPasses, fullSuiteRuns: 0, fullSuitePasses: 0 },
           this.options.env
@@ -172,7 +174,7 @@ export class Verifier {
       });
       const fullSuiteInfraKind = infrastructureFailureKind(result);
       if (fullSuiteInfraKind) {
-        return infrastructureResult(result, fullSuiteInfraKind, {
+        return infrastructureResult(result, `full-suite run ${i + 1}/${fullSuiteTarget} seed=${seedBase + i}`, fullSuiteInfraKind, {
           isolatedRuns: isolatedTarget,
           isolatedPasses,
           fullSuiteRuns: i + 1,

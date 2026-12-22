@@ -197,6 +197,40 @@ describe("attemptOneFix", () => {
     expect(task.attempts).toBe(MAX_FIX_ATTEMPTS);
   });
 
+  it("logs a failure's error text once, cut to 5 lines; retrying and needs_human point to that event", async () => {
+    const trace = Array.from({ length: 9 }, (_, i) => `trace line ${i + 1}`).join("\n");
+    const runner: FixerContext["runner"] = {
+      run: () =>
+        Promise.resolve({
+          exitCode: 1,
+          timedOut: false,
+          cases: [{ classname: "FooTest", name: "it is flaky", status: "failed", message: trace }],
+          output: "",
+          stderr: "",
+          durationMs: 1,
+          command: "fake",
+        }),
+    };
+    for (let i = 0; i < MAX_FIX_ATTEMPTS; i += 1) await attemptOneFix(baseContext(new FakeFixerAgent(), 1, { runner }));
+
+    const logged = readFileSync(join(root, "runs", "r1", "events.jsonl"), "utf8")
+      .split("\n")
+      .filter((line) => line.length > 0)
+      .map((line) => JSON.parse(line) as { timestamp: string; type: string; detail: string });
+    const verified = logged.filter((e) => e.type === "verified");
+    const followUps = logged.filter((e) => e.type === "retrying" || e.type === "needs_human");
+    expect(verified).toHaveLength(3);
+    expect(followUps.map((e) => e.type)).toEqual(["retrying", "retrying", "needs_human"]);
+    for (const [i, event] of verified.entries()) {
+      expect(event.detail).toContain("trace line 5\n… [4 more lines]");
+      expect(event.detail).not.toContain("trace line 6");
+      expect(followUps[i]!.detail).toBe(
+        `attempt=${i + 1}/3 reason=isolated_run_failed isolated=0/1 fullSuite=0/0; error text in the verified event at ${event.timestamp}`
+      );
+    }
+    expect(queue.getByTestId("FooTest::it is flaky")?.notes).toContain("trace line 9"); // the task keeps the full text
+  });
+
   describe("reset-then-run (regression: run-20261222-075613)", () => {
     const fakeCredential = ["not", "a", "real", "value"].join("-");
 

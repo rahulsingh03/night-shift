@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CheatPatterns, TestRunner } from "../adapters/types.js";
+import { errorTextIn, firstLines } from "../events/errorText.js";
 import type { EventLog } from "../events/EventLog.js";
 import type { QueueStore } from "../queue/QueueStore.js";
 import type { TaskRecord } from "../queue/types.js";
@@ -86,7 +87,7 @@ async function resolveBaseline(ctx: FixerContext, task: TaskRecord): Promise<Bas
     ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
   });
   if (!outcome.ok) {
-    const detail = `${outcome.kind} failure during baseline: command=${outcome.result.command} exit=${outcome.result.exitCode} cases=${outcome.result.cases.length} ${infrastructureEvidence(outcome.result, ctx.childEnv)}`;
+    const detail = `${outcome.kind} failure during baseline: mode=full_suite exit=${outcome.result.exitCode} cases=${outcome.result.cases.length} ${infrastructureEvidence(outcome.result, ctx.childEnv)}`;
     return { kind: "infra", detail, infraKind: outcome.kind };
   }
   const { baseline } = outcome;
@@ -104,10 +105,11 @@ function refundInfrastructureFailure(
   ctx: FixerContext,
   task: TaskRecord,
   detail: string,
-  kind: InfrastructureFailureKind | undefined
+  kind: InfrastructureFailureKind | undefined,
+  eventDetail: string = detail
 ): FixAttemptResult {
   ctx.queue.returnToQueueRefundingAttempt(task.id, ctx.workerId, `infrastructure failure: ${detail}`);
-  ctx.events.write({ agent: "fixer", task: task.testId, type: "infrastructure_failure", detail });
+  ctx.events.write({ agent: "fixer", task: task.testId, type: "infrastructure_failure", detail: eventDetail });
   return { outcome: "infrastructure_failure", testId: task.testId, detail, ...(kind ? { infrastructureKind: kind } : {}) };
 }
 
@@ -205,12 +207,13 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
   const baselineReport = baseline.knownBroken
     ? ` knownBroken=${baseline.knownBroken.length} excluded=[${(verdict.knownBrokenExcluded ?? []).join(", ")}]`
     : " knownBroken=none(strict)";
-  const failureReport = verdict.ok ? "" : ` detail=${verdict.detail ?? "none"}`;
-  ctx.events.write({
+  const counts = `reason=${verdict.reason ?? "none"} isolated=${verdict.isolatedPasses}/${verdict.isolatedRuns} fullSuite=${verdict.fullSuitePasses}/${verdict.fullSuiteRuns}`;
+  const failureReport = verdict.ok ? "" : ` detail=${firstLines(verdict.detail ?? "none")}`;
+  const verified = ctx.events.write({
     agent: "fixer",
     task: task.testId,
     type: "verified",
-    detail: `ok=${verdict.ok} reason=${verdict.reason ?? "none"} isolated=${verdict.isolatedPasses}/${verdict.isolatedRuns} fullSuite=${verdict.fullSuitePasses}/${verdict.fullSuiteRuns}${baselineReport}${failureReport}`,
+    detail: `ok=${verdict.ok} ${counts}${baselineReport}${failureReport}`,
   });
 
   if (verdict.ok) {
@@ -219,14 +222,16 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
   }
 
   abandonAndCheck(ctx, task, branch);
+  // The verified event has the error text; the task's notes keep it in full. No other event repeats it.
+  const eventDetail = `attempt=${task.attempts}/${MAX_FIX_ATTEMPTS} ${counts}; ${errorTextIn(verified)}`;
   if (verdict.reason === "infrastructure_failure") {
     // Not evidence about the fix: the tests never really ran. Back to the queue with the attempt
     // refunded (never needs_human from this path); the worker counts consecutive infrastructure
     // failures and halts the role after 5 in a row (3 for database connectivity).
-    return refundInfrastructureFailure(ctx, task, verdict.detail ?? "infrastructure failure", verdict.infrastructureKind);
+    return refundInfrastructureFailure(ctx, task, verdict.detail ?? "infrastructure failure", verdict.infrastructureKind, eventDetail);
   }
   const detail = verdict.reason ? `${verdict.reason}: ${verdict.detail ?? "no further detail"}` : verdict.detail;
-  return finishAttempt(ctx, task, "verification_failed", detail);
+  return finishAttempt(ctx, task, "verification_failed", detail, eventDetail);
 }
 
 /** Failure outcomes that still have attempts remaining go back to confirmed_flaky; exhausted ones go to needs_human. */
@@ -236,7 +241,9 @@ function finishAttempt(
   ctx: FixerContext,
   task: TaskRecord,
   outcome: "fixed" | FailureKind,
-  detail?: string
+  detail?: string,
+  /** For the event, when an earlier event already has the error text; default: the detail's first lines. */
+  eventDetail: string = firstLines(detail ?? outcome)
 ): FixAttemptResult {
   if (outcome === "fixed") {
     ctx.queue.markFixed(task.id, ctx.workerId);
@@ -258,6 +265,6 @@ function finishAttempt(
   } else {
     ctx.queue.returnToQueue(task.id, ctx.workerId, detail ?? outcome);
   }
-  ctx.events.write({ agent: "fixer", task: task.testId, type: reportedOutcome, detail: detail ?? outcome });
+  ctx.events.write({ agent: "fixer", task: task.testId, type: reportedOutcome, detail: eventDetail });
   return { outcome: reportedOutcome, testId: task.testId, ...(detail ? { detail } : {}) };
 }

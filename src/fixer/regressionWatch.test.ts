@@ -138,7 +138,10 @@ describe("regression watch", () => {
     expect(task.state).toBe("needs_human");
     expect(task.notes).toMatch(/^\[measured\] flakeRate=0\.3\n\[regression\] .*isolated=4\/5/);
     expect(logged("regression_detected")[0]!.task).toBe(TEST_ID);
-    expect(logged("needs_human")).toHaveLength(1); // what reconcile looks for
+    // reconcile looks for needs_human; it points to the first event instead of repeating the error
+    expect(logged("needs_human").map((e) => e.detail)).toEqual([
+      `fix no longer holds; error text in the regression_detected event at ${logged("regression_detected")[0]!.timestamp}`,
+    ]);
     expect(git(["rev-parse", "HEAD"], repo)).toBe(baseCommit);
   });
 

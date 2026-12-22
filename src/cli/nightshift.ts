@@ -17,6 +17,7 @@ import { createRun, generateRunId, loadRun, resumeRun, runExists, type ResumedRu
 import { selectConfiguredAdapter } from "../supervisor/buildContexts.js";
 import { SpendLedger } from "../supervisor/spendLedger.js";
 import { runPathsFor } from "../supervisor/paths.js";
+import { redactSecrets } from "../testrunner/spawnWithTimeout.js";
 import { resolvePinnedCommit, setupIsolatedWorkspaces } from "../workspace/isolation.js";
 import { QueueStore } from "../queue/QueueStore.js";
 
@@ -127,6 +128,13 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     adapter,
     events,
   });
+
+  // The command is the same for every round but for its seed or test: logged here once per role, never per round.
+  for (const { role, appPath } of handles) {
+    const command = redactSecrets(adapter.describeTemplate?.(appPath) ?? `${adapter.name} adapter (no command template)`, roleEnv(role, config));
+    const detail = `role=${role} cwd=${appPath} configuredDb=${worktreeEnv(role, config).dbDatabase} command=${command}`;
+    events.write({ agent: "supervisor", task: null, type: "round_template", detail });
+  }
 
   const paths = runPathsFor(config, runId);
   // Opened once here and closed immediately: node:sqlite's one-time switch to WAL mode needs a

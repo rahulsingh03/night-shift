@@ -90,6 +90,10 @@ export class GenericCommandAdapter implements TestFrameworkAdapter {
     }
   }
 
+  describeTemplate(_cwd: string): string {
+    return this.options.testCommandTemplate;
+  }
+
   isolationEnv(_role: WorkerRole): Record<string, string> {
     return {}; // an arbitrary command's project owns its own isolation; Night Shift takes no position
   }

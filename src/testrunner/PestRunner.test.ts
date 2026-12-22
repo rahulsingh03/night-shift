@@ -157,7 +157,10 @@ describe("PestRunner", () => {
     const result = await runner.run({ cwd: dir, timeoutMs: 5_000 });
 
     expect(result.output).toContain(`--configuration=${join(dir, "phpunit.nightshift.xml")}`);
-    expect(runner.describeCommand({ cwd: dir })).toContain("--configuration=");
+    const template = runner.describeTemplate(dir);
+    expect(template).toContain(`${binaryPath} --colors=never --configuration=${join(dir, "phpunit.nightshift.xml")}`);
+    expect(template).toContain("--random-order-seed=<seed>");
+    expect(template).toContain("--filter=<test>");
   });
 
   it("spawns with exactly the given child env and redacts DB_PASSWORD from captured output", async () => {

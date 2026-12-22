@@ -92,23 +92,19 @@ describe("runHuntCycle / runHuntLoop", () => {
     expect(tallies.roundsSeen("FooTest::a")).toBe(1);
   });
 
-  it("emits round_started (role, cwd, command, configured DB name) before the round runs", async () => {
-    process.env.NIGHTSHIFT_TEST_JUNIT = `<testsuite>${caseXml("a", "FooTest", false)}</testsuite>`;
-    ctx = { ...ctx, configuredDbName: "nightshift_test_hunter" };
+  it("logs one event per round with only its mode, seed, test and result, never the command", async () => {
+    process.env.NIGHTSHIFT_TEST_JUNIT = `<testsuite>${caseXml("a", "FooTest", false)}${caseXml("b", "FooTest", true)}</testsuite>`;
+    process.env.NIGHTSHIFT_TEST_EXIT = "1";
 
-    await runHuntCycle(ctx, { baseSeed: 1000, cycleNumber: 0, isolatedRerunsPerCycle: 0 });
+    await runHuntCycle({ ...ctx, minRounds: 100 }, { baseSeed: 1000, cycleNumber: 0, isolatedRerunsPerCycle: 2 });
 
     const events = readEvents(eventsPath);
-    const startedIdx = events.findIndex((e) => e.type === "round_started");
-    const finishedIdx = events.findIndex((e) => e.type === "round_finished");
-    expect(startedIdx).toBeGreaterThanOrEqual(0);
-    expect(startedIdx).toBeLessThan(finishedIdx);
-    const detail = events[startedIdx]!.detail;
-    expect(detail).toContain("role=hunter");
-    expect(detail).toContain(`cwd=${dir}`);
-    expect(detail).toContain("--random-order-seed=1000");
-    expect(detail).toContain("configuredDb=nightshift_test_hunter");
-    expect(detail).not.toMatch(/password|DB_USERNAME/i);
+    expect(events.filter((e) => e.type.startsWith("round_")).map((e) => [e.type, e.task, e.detail])).toEqual([
+      ["round_finished", null, "mode=full_suite seed=1000 result=failed passed=1 failed=1 skipped=0"],
+      ["round_finished", "FooTest::a", "mode=isolated result=passed"],
+      ["round_finished", "FooTest::b", "mode=isolated result=failed"],
+    ]);
+    expect(readFileSync(eventsPath, "utf8")).not.toContain("--log-junit");
   });
 
   it("regression: a relative cwd is refused before spawn and treated as an infrastructure failure, never a round", async () => {
@@ -222,7 +218,7 @@ describe("runHuntCycle / runHuntLoop", () => {
       );
       // the reset happens before every confirmation rerun
       const resetIdx = events.findIndex((e) => e.type === "state_reset");
-      const firstConfirmation = events.findIndex((e) => e.type === "round_started" && e.detail.includes("mode=confirmation"));
+      const firstConfirmation = events.findIndex((e) => e.type === "round_finished" && e.detail.includes("mode=confirmation"));
       expect(resetIdx).toBeGreaterThanOrEqual(0);
       expect(resetIdx).toBeLessThan(firstConfirmation);
     });
@@ -362,7 +358,7 @@ describe("runHuntCycle / runHuntLoop", () => {
 
       expect(queue.getByTestId("FooTest::c")?.state).toBe("candidate");
       const infra = readEvents(eventsPath).find((e) => e.type === "infrastructure_failure");
-      expect(infra?.detail).toContain("command=role-state-reset");
+      expect(infra?.detail).toContain("mode=state_reset");
       expect(infra?.detail).toContain("migrate:fresh exited 1");
     });
   });
@@ -482,7 +478,8 @@ describe("runHuntCycle / runHuntLoop", () => {
       const infraFailures = events.filter((e) => e.type === "infrastructure_failure");
       expect(infraFailures).toHaveLength(5); // logged once per failed cycle, never flooding beyond that
       for (const event of infraFailures) {
-        expect(event.detail).toContain("command=");
+        expect(event.detail).toContain("mode=full_suite seed=");
+        expect(event.detail).not.toContain("command=");
         expect(event.detail).toContain(`cwd=${dir}`);
         expect(event.detail).toContain("exit=");
       }

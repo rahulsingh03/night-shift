@@ -119,7 +119,18 @@ describe("nightshift main (real child processes, --fake-model)", () => {
       const events = readFileSync(join(runsRoot, runId, "events.jsonl"), "utf8")
         .split("\n")
         .filter((line) => line.length > 0)
-        .map((line) => JSON.parse(line) as { agent: string; type: string });
+        .map((line) => JSON.parse(line) as { agent: string; type: string; detail: string });
+
+      // the test command is logged once per role, whatever the number of rounds
+      const withCommand = events.filter((e) => e.detail.includes("--log-junit"));
+      expect(withCommand.map((e) => [e.type, e.detail.split(" ")[0]])).toEqual([
+        ["round_template", "role=hunter"],
+        ["round_template", "role=fixer"],
+      ]);
+      const humanLog = readFileSync(join(runsRoot, "night-shift.log"), "utf8");
+      expect(humanLog).toContain(`run=${runId} run_started`);
+      expect(humanLog).toContain(`run=${runId} run_stopped deadline_reached`);
+      expect(humanLog).not.toMatch(/round_|cycle_|heartbeat/);
 
       expect(events.some((e) => e.agent === "supervisor" && e.type === "run_started")).toBe(true);
       expect(events.some((e) => e.agent === "hunter" && e.type === "worker_ready")).toBe(true);

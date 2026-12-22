@@ -1,5 +1,4 @@
-import type { EventInput, EventLog } from "../events/EventLog.js";
-import { appendHumanLog, humanLogPath } from "../events/humanLog.js";
+import type { EventLog } from "../events/EventLog.js";
 import { redactSecrets } from "../testrunner/spawnWithTimeout.js";
 import { isPastDeadline, markRunStopped, recordActiveTime, type RunRecord } from "./RunStore.js";
 import type { SpendLedger } from "./spendLedger.js";
@@ -64,8 +63,6 @@ export interface SupervisorOptions {
   readonly crashWindowMs?: number;
   /** Env whose secret-looking values are redacted from crash messages (default process.env). */
   readonly redactEnv?: Readonly<Record<string, string | undefined>>;
-  /** Human-readable run log shared by all runs (default <runsRoot>/night-shift.log). */
-  readonly logPath?: string;
   readonly clock?: () => number;
   readonly setTimer?: (fn: () => void, ms: number) => unknown;
   readonly clearTimer?: (handle: unknown) => void;
@@ -158,14 +155,8 @@ export class Supervisor {
   private failRun(reason: StopReason, detail: string): void {
     if (this.stopping) return;
     this.failureDetail = detail;
-    this.record({ agent: "supervisor", task: null, type: "run_failed", detail: `reason=${reason} ${detail}` });
+    this.options.events.write({ agent: "supervisor", task: null, type: "run_failed", detail: `reason=${reason} ${detail}` });
     this.stop(reason);
-  }
-
-  /** Writes an event to events.jsonl and mirrors it as one line in runs/night-shift.log. */
-  private record(event: EventInput): void {
-    const written = this.options.events.write(event);
-    appendHumanLog(this.options.logPath ?? humanLogPath(this.options.runsRoot), this.options.runId, written);
   }
 
   /** Persists active time, then checks deadline and budget, without waiting for the next poll tick. Exposed for tests. */
@@ -214,7 +205,7 @@ export class Supervisor {
       });
       if (!clean) {
         const message = lastErrorMessage(stderrTail, this.options.redactEnv ?? process.env);
-        this.record({
+        this.options.events.write({
           agent: "supervisor",
           task: null,
           type: "worker_crashed",
@@ -268,7 +259,7 @@ export class Supervisor {
         state.backoffTimer = null;
         if (this.stopping) return;
         state.restarts += 1;
-        this.record({
+        this.options.events.write({
           agent: "supervisor",
           task: null,
           type: "worker_restarted",

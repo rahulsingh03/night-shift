@@ -11,8 +11,8 @@ export type WorkerRole = "hunter" | "fixer";
  */
 export interface TestRunner {
   run(options: RunTestsOptions): Promise<TestRunResult>;
-  /** The command line run() would execute for these options (no secrets), for a round_started log line. Optional. */
-  describeCommand?(options: RunTestsOptions): string;
+  /** The command line run() executes in `cwd`, with placeholders for what varies per round; logged once per role (round_template). */
+  describeTemplate?(cwd: string): string;
 }
 
 /**
