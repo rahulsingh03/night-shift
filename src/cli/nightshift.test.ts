@@ -54,6 +54,11 @@ function createFixtureTargetRepo(root: string, subdir = "backend", repoName = "f
   return repoPath;
 }
 
+/** The run folders only: runsRoot also holds night-shift.log, shared by all runs. */
+function listRuns(runsRoot: string): string[] {
+  return readdirSync(runsRoot).filter((name) => name.startsWith("run-"));
+}
+
 const ENV_KEYS = [
   "OMEGA_MODEL",
   "TARGET_REPO_PATH",
@@ -103,7 +108,7 @@ describe("nightshift main (real child processes, --fake-model)", () => {
       await main(["--fake-model"]); // the brief's own flag spelling, not just the env var
 
       const runsRoot = join(root, "runs");
-      const runDirs = readdirSync(runsRoot);
+      const runDirs = listRuns(runsRoot);
       expect(runDirs).toHaveLength(1);
       const runId = runDirs[0]!;
 
@@ -122,6 +127,7 @@ describe("nightshift main (real child processes, --fake-model)", () => {
       // the real Hunter worker process actually ran at least one real round against the fake pest binary
       expect(events.some((e) => e.agent === "hunter" && e.type === "round_finished")).toBe(true);
       expect(events.some((e) => e.agent === "supervisor" && e.type === "run_stopped")).toBe(true);
+      expect(events.filter((e) => e.type === "worker_crashed" || e.type === "cycle_error")).toEqual([]);
     },
     30_000
   );
@@ -140,7 +146,7 @@ describe("nightshift main (real child processes, --fake-model)", () => {
       await main(["--fake-model"]);
 
       const runsRoot = join(root, "runs");
-      const [runId] = readdirSync(runsRoot);
+      const [runId] = listRuns(runsRoot);
       const firstRecord = loadRun(runsRoot, runId!);
       expect(firstRecord.status).toBe("stopped");
 
@@ -165,7 +171,7 @@ describe("nightshift main (real child processes, --fake-model)", () => {
       await main(["--resume", runId!, "--fake-model"]);
 
       // the same run id, with a new deadline for the time left, stopped again
-      expect(readdirSync(runsRoot).filter((name) => name.startsWith("run-"))).toEqual([runId]);
+      expect(listRuns(runsRoot)).toEqual([runId]);
       const secondRecord = loadRun(runsRoot, runId!);
       expect(Date.parse(secondRecord.deadlineAt) - resumedAt).toBeGreaterThanOrEqual(8_000);
       expect(Date.parse(secondRecord.deadlineAt) - resumedAt).toBeLessThan(10_000);
@@ -198,7 +204,7 @@ describe("nightshift main (real child processes, --fake-model)", () => {
       await main(["--fake-model"]);
 
       const runsRoot = join(root, "runs");
-      const [runId] = readdirSync(runsRoot);
+      const [runId] = listRuns(runsRoot);
       const record = loadRun(runsRoot, runId!);
       expect(record.status).toBe("stopped");
 
@@ -233,7 +239,7 @@ describe("nightshift main (real child processes, --fake-model)", () => {
       await expect(main(["--fake-model"])).rejects.toThrow(/Startup smoke test failed/);
 
       const runsRoot = join(root, "runs");
-      const [runId] = readdirSync(runsRoot);
+      const [runId] = listRuns(runsRoot);
       const events = readFileSync(join(runsRoot, runId!, "events.jsonl"), "utf8")
         .split("\n")
         .filter((line) => line.length > 0)

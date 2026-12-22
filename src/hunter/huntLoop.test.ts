@@ -8,7 +8,8 @@ import { PestRunner } from "../testrunner/PestRunner.js";
 import { FakeHunterAgent, type HunterAgent } from "./HunterAgent.js";
 import { HunterTallyStore } from "./HunterTallyStore.js";
 import { runHuntCycle, runHuntLoop } from "./huntLoop.js";
-import type { HunterContext } from "./runHunter.js";
+import type { TestRunner } from "../adapters/types.js";
+import { confirmSuspectedFlaky, type HunterContext } from "./runHunter.js";
 
 /** Reads one run's events.jsonl back as parsed objects, in write order. */
 function readEvents(eventsPath: string): NightShiftEvent[] {
@@ -188,6 +189,7 @@ describe("runHuntCycle / runHuntLoop", () => {
         ...ctx,
         runner: new PestRunner({ pestBinary: writeSequencePestBinary(statuses) }),
         confirmationRuns: 4,
+        adaptiveConfirmationRuns: 8,
         resetState: () => {
           resets += 1;
           return Promise.resolve({ ok: resetOk, detail: resetOk ? "db=nightshift_test_hunter redisDb=12" : "migrate:fresh exited 1" });
@@ -308,12 +310,46 @@ describe("runHuntCycle / runHuntLoop", () => {
 
       const task = queue.getByTestId("FooTest::c");
       expect(task?.state).toBe("unstable_environment");
-      expect(task?.notes).toContain("afterReset passed=4 failed=0");
+      expect(task?.notes).toContain("afterReset passed=8 failed=0"); // the whole adaptive budget
       expect(tallies.get("FooTest::c")).toBeNull();
       const events = readEvents(eventsPath);
-      expect(events.find((e) => e.type === "flake_classified")?.detail).toContain("verdict=unstable_environment afterReset passed=4 failed=0");
+      expect(events.find((e) => e.type === "flake_classified")?.detail).toMatch(/^verdict=unstable_environment afterReset passed=8 failed=0 .* adaptiveReruns=8\/8$/);
       expect(events.some((e) => e.type === "marked_unstable_environment")).toBe(true);
       expect(events.some((e) => e.type === "confirmed_flaky")).toBe(false);
+    });
+
+    it("a failure that only reproduces in the adaptive reruns still confirms flaky, with the real counts", async () => {
+      // rounds 1-2: fail, pass; the first 4 reruns pass, then pass, fail
+      await twoCycles(confirmingContext(["fail", "pass", "pass", "pass", "pass", "pass", "pass", "fail"]));
+
+      const task = queue.getByTestId("FooTest::c");
+      expect(task?.state).toBe("confirmed_flaky");
+      expect(task?.notes).toContain("failed=1 of 6 runs after reset");
+      const events = readEvents(eventsPath);
+      expect(events.find((e) => e.type === "adaptive_reruns_started")?.detail).toContain("not reproduced in 4 reruns (passed=4 failed=0");
+      expect(events.find((e) => e.type === "flake_classified")?.detail).toMatch(/passed=5 failed=1 .*adaptiveReruns=6\/8$/);
+    });
+
+    it("by default gives an unreproduced failure 50 reruns in total before unstable_environment", async () => {
+      let reruns = 0;
+      const runner: TestRunner = {
+        run: () => {
+          reruns += 1;
+          return Promise.resolve({
+            exitCode: 0,
+            timedOut: false,
+            cases: [{ name: "c", classname: "FooTest", status: "passed" }],
+            output: "",
+            stderr: "",
+            durationMs: 1,
+            command: "fake",
+          });
+        },
+      };
+      queue.registerCandidate("FooTest::c");
+      tallies.record("FooTest::c", "failed", "once");
+      expect(await confirmSuspectedFlaky({ ...ctx, runner }, "FooTest::c")).toBe("unstable_environment");
+      expect(reruns).toBe(50);
     });
 
     it("a failed reset is an infrastructure failure: nothing is confirmed, the test stays a candidate", async () => {

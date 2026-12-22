@@ -136,6 +136,7 @@ export async function runHuntLoop(
       const post = await runHuntCycle(ctx, { baseSeed, cycleNumber, ...(isolatedRerunsPerCycle !== undefined ? { isolatedRerunsPerCycle } : {}) });
       consecutiveInfraFailures = 0;
       consecutiveConnectivityFailures = 0;
+      ctx.soak?.cycleFinished();
       if (post.errors > 0 && post.succeeded === 0) countCycleErrors(post.errors, "task post-processing failed (see cycle_error events)");
       else consecutiveCycleErrors = 0;
     } catch (error) {

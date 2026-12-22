@@ -87,6 +87,19 @@ export function checkoutDetached(worktreePath: string, commit: string): void {
   runGit(["checkout", "--detach", commit], worktreePath);
 }
 
+export function branchExists(worktreePath: string, branch: string): boolean {
+  return runGit(["branch", "--list", branch], worktreePath) !== "";
+}
+
+/**
+ * Checks out a ref detached, overwriting untracked files in the way: commitAll's `git add -A` can put
+ * the generated phpunit.nightshift.xml / .env.testing on a fix branch, and they are untracked elsewhere.
+ * Only call it with nothing worth keeping in the worktree (see resetWorktree).
+ */
+export function forceCheckoutDetached(worktreePath: string, ref: string): void {
+  runGit(["checkout", "--force", "--detach", ref], worktreePath);
+}
+
 /** Force-deletes a local branch; a no-op (no throw) when it does not exist. */
 export function deleteBranchIfExists(worktreePath: string, branch: string): void {
   try {

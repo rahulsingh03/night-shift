@@ -96,6 +96,11 @@ export class QueueStore {
       );
       CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state);
     `);
+    // Added after the first release: a resumed older run's database lacks it.
+    const columns = this.get("PRAGMA table_info(tasks)").all() as unknown as { name: string }[];
+    if (!columns.some((column) => column.name === "last_checked_at")) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN last_checked_at TEXT");
+    }
   }
 
   private nowIso(): string {
@@ -304,6 +309,28 @@ export class QueueStore {
   /** fixing -> confirmed_flaky: a failed attempt that still has retries left. Clears the lease. */
   returnToQueue(id: number, workerId: string, notes: string): TaskRecord {
     return this.transitionById(id, "fixing", "confirmed_flaky", workerId, { notes });
+  }
+
+  /** The fixed task longest without a check, if it was fixed (or last checked) at least intervalMs ago. */
+  nextFixedDueForCheck(intervalMs: number): TaskRecord | null {
+    const dueBefore = new Date(this.clock().getTime() - intervalMs).toISOString();
+    const row = this.get(
+      `SELECT * FROM tasks
+       WHERE state = 'fixed' AND COALESCE(last_checked_at, updated_at) <= ?
+       ORDER BY COALESCE(last_checked_at, updated_at) ASC LIMIT 1`
+    ).get(dueBefore) as TaskRow | undefined;
+    return row ? this.mapRow(row) : null;
+  }
+
+  /** Records that a fixed task was just checked. Leaves updated_at alone: the state did not change. */
+  recordFixedCheck(id: number): void {
+    this.get("UPDATE tasks SET last_checked_at = ? WHERE id = ? AND state = 'fixed'").run(this.nowIso(), id);
+  }
+
+  /** fixed -> needs_human: a later check found the fix no longer holds. The reason is appended to the notes. */
+  markRegressed(testId: string, reason: string): TaskRecord {
+    const earlier = this.getByTestId(testId)?.notes;
+    return this.transitionByTestId(testId, "fixed", "needs_human", { notes: [earlier, `[regression] ${reason}`].filter(Boolean).join("\n") });
   }
 
   /**

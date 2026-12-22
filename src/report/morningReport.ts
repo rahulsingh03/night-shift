@@ -20,7 +20,12 @@ export interface MorningReport {
   /** Set only when the latest session failed: a failure that was later resumed is not the run's outcome. */
   readonly runFailed: string | null;
   readonly workers: Readonly<Record<ReportRole, RoleHealth>>;
-  /** Tasks per terminal-ish outcome event, counted once per test. */
+  /** Full-suite rounds run while the queue was quiet. */
+  readonly soakRounds: number;
+  /** Completed re-checks of fixed tests, and the tests whose fix no longer held. */
+  readonly regressionChecks: number;
+  readonly regressions: readonly string[];
+  /** Tasks per terminal-ish outcome event, counted once per test. A regressed fix counts as needs_human, not fixed. */
   readonly tasks: Readonly<Record<"confirmed_flaky" | "fixed" | "needs_human" | "marked_broken" | "marked_unstable_environment", number>>;
 }
 
@@ -52,7 +57,9 @@ export function buildMorningReport(runId: string, events: readonly NightShiftEve
     })
   ) as Record<ReportRole, RoleHealth>;
 
-  const distinctTasks = (type: string): number => new Set(events.filter((e) => e.type === type).map((e) => e.task)).size;
+  const tasksWith = (type: string): Set<string | null> => new Set(events.filter((e) => e.type === type).map((e) => e.task));
+  const distinctTasks = (type: string): number => tasksWith(type).size;
+  const regressed = tasksWith("regression_detected");
   const latestSession = events.slice(events.findLastIndex((e) => e.type === "run_resumed") + 1);
   return {
     runId,
@@ -60,9 +67,12 @@ export function buildMorningReport(runId: string, events: readonly NightShiftEve
     stopReason: latestSession.filter((e) => e.type === "run_stopped").at(-1)?.detail ?? null,
     runFailed: latestSession.filter((e) => e.type === "run_failed").at(-1)?.detail ?? null,
     workers,
+    soakRounds: events.filter((e) => e.type === "round_finished" && e.detail.includes("mode=full_suite") && e.detail.endsWith("phase=soak")).length,
+    regressionChecks: events.filter((e) => e.type === "regression_check_finished").length,
+    regressions: [...regressed].filter((task) => task !== null),
     tasks: {
       confirmed_flaky: distinctTasks("confirmed_flaky"),
-      fixed: distinctTasks("fixed"),
+      fixed: [...tasksWith("fixed")].filter((task) => !regressed.has(task)).length,
       needs_human: distinctTasks("needs_human"),
       marked_broken: distinctTasks("marked_broken"),
       marked_unstable_environment: distinctTasks("marked_unstable_environment"),
@@ -95,6 +105,13 @@ export function renderMorningReport(report: MorningReport): string {
     `- Needs a human: ${report.tasks.needs_human}`,
     `- Broken (report only): ${report.tasks.marked_broken}`,
     `- Unstable environment (report only): ${report.tasks.marked_unstable_environment}`,
+    "",
+    "## Soak and regression watch",
+    "",
+    `- Soak rounds: ${report.soakRounds}`,
+    `- Regression checks: ${report.regressionChecks}`,
+    `- Regressions: ${report.regressions.length}`,
+    ...report.regressions.map((task) => `  - ${task}`),
     "",
   ];
   return lines.join("\n");

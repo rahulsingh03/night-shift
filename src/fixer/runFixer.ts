@@ -49,6 +49,8 @@ export interface FixerContext {
    * `cachePath` for the rest of the run. Omit to keep the strict rule (every full-suite run exits 0).
    */
   readonly baseline?: { readonly cachePath: string; readonly runs?: number; readonly seedBase?: number };
+  /** Overrides for the regression watch (fixer/regressionWatch.ts): 30 minutes, 20 isolated and 3 full-suite runs. */
+  readonly regressionWatch?: { readonly intervalMs?: number; readonly isolatedRuns?: number; readonly fullSuiteRuns?: number };
 }
 
 type BaselineResolution =
@@ -109,7 +111,7 @@ function refundInfrastructureFailure(
   return { outcome: "infrastructure_failure", testId: task.testId, detail, ...(kind ? { infrastructureKind: kind } : {}) };
 }
 
-function checkIntegrity(ctx: FixerContext, task: string, when: string): void {
+export function checkIntegrity(ctx: FixerContext, task: string, when: string): void {
   const repaired = ctx.ensureWorkspaceIntegrity?.() ?? [];
   if (repaired.length > 0) {
     ctx.events.write({ agent: "fixer", task, type: "workspace_integrity_repaired", detail: `${when}: regenerated ${repaired.join(", ")}` });

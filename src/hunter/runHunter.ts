@@ -12,6 +12,7 @@ import type { Classification } from "./classify.js";
 import { classify, MIN_ROUNDS } from "./classify.js";
 import { HunterTallyStore } from "./HunterTallyStore.js";
 import { measuredFlakeRate, measuredNotesLine } from "./flakeMeasurement.js";
+import type { SoakMonitor } from "./soak.js";
 import type { HunterAgent } from "./HunterAgent.js";
 
 /**
@@ -78,9 +79,17 @@ export interface HunterContext {
   readonly resetState?: () => Promise<{ readonly ok: boolean; readonly detail: string }>;
   /** Isolated reruns after the reset, per suspected test (default {@link DEFAULT_CONFIRMATION_RUNS}). */
   readonly confirmationRuns?: number;
+  /**
+   * Total reruns allowed (the first `confirmationRuns` included) for a test whose earlier failure
+   * did not reproduce in those first ones (default {@link DEFAULT_ADAPTIVE_CONFIRMATION_RUNS}).
+   */
+  readonly adaptiveConfirmationRuns?: number;
+  /** Detects a quiet queue and reports on the soak phase; omitted in tests that don't need it. */
+  readonly soak?: SoakMonitor;
 }
 
 export const DEFAULT_CONFIRMATION_RUNS = 10;
+export const DEFAULT_ADAPTIVE_CONFIRMATION_RUNS = 50;
 
 /** Logs what a round is about to run: role, cwd, command and configured DB name. Never credentials. */
 function logRoundStarted(
@@ -233,6 +242,7 @@ export async function runFullSuiteRound(ctx: HunterContext, seed: number): Promi
     ...(ctx.childEnv ? { env: ctx.childEnv } : {}),
   };
   logRoundStarted(ctx, runOptions, "full_suite", null);
+  const phase = ctx.soak?.isSoaking ? " phase=soak" : "";
   const started = Date.now();
   const result = await ctx.runner.run(runOptions);
   const fullSuiteInfraKind = infrastructureFailureKind(result);
@@ -243,7 +253,7 @@ export async function runFullSuiteRound(ctx: HunterContext, seed: number): Promi
     agent: "hunter",
     task: null,
     type: "round_finished",
-    detail: `mode=full_suite seed=${seed} exit=${result.exitCode} cases=${result.cases.length} durationMs=${Date.now() - started}`,
+    detail: `mode=full_suite seed=${seed} exit=${result.exitCode} cases=${result.cases.length} durationMs=${Date.now() - started}${phase}`,
   });
 
   const outcomes = applyObservations(result.cases, ctx.queue, ctx.tallies, ctx.minRounds);
@@ -350,12 +360,40 @@ function resetFailure(ctx: HunterContext, detail: string): InfrastructureFailure
   return logInfrastructureFailure(ctx, result, infrastructureFailureKind(result) ?? "runner");
 }
 
+interface RerunCounts {
+  readonly passed: number;
+  readonly failed: number;
+  readonly notRun: number;
+}
+
+/** One isolated confirmation rerun; an infrastructure failure throws, a failure is added to the tally as evidence. */
+async function rerunForConfirmation(ctx: HunterContext, testIdValue: string, counts: RerunCounts): Promise<RerunCounts> {
+  const runOptions: RunTestsOptions = {
+    cwd: ctx.cwd,
+    filter: filterForTestId(testIdValue),
+    ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
+    ...(ctx.childEnv ? { env: ctx.childEnv } : {}),
+  };
+  logRoundStarted(ctx, runOptions, "confirmation", testIdValue);
+  const result = await ctx.runner.run(runOptions);
+  const infraKind = infrastructureFailureKind(result);
+  if (infraKind) throw logInfrastructureFailure(ctx, result, infraKind);
+  const matching = result.cases.find((testCase) => buildTestId(testCase) === testIdValue);
+  const status = matching ? normalizeStatus(matching.status) : null;
+  if (status === "passed") return { ...counts, passed: counts.passed + 1 };
+  if (status === null) return { ...counts, notRun: counts.notRun + 1 };
+  ctx.tallies.record(testIdValue, "failed", matching?.message); // more evidence for the hypothesis
+  return { ...counts, failed: counts.failed + 1 };
+}
+
 /**
  * The confirmation step for one suspected-flaky test: reset the role's state (its own Redis DB and
- * database, via ctx.resetState), then rerun the test in isolation `confirmationRuns` times. Flaky
- * only if it still both passes and fails after the reset; otherwise the earlier failures came from
- * state left behind by other tests or rounds, and it is marked unstable_environment (report only).
- * Logs one flake_classified event with the before/after-reset pass/fail counts either way.
+ * database, via ctx.resetState), then rerun the test in isolation `confirmationRuns` times. If the
+ * failure did not reproduce, keep rerunning up to `adaptiveConfirmationRuns` in total, stopping at
+ * the first failure: a rare flake needs more than 10 tries to show. Flaky only if it both passes and
+ * fails after the reset; otherwise the earlier failures came from state left behind by other tests
+ * or rounds, and it is marked unstable_environment (report only). Logs one flake_classified event
+ * with the before/after-reset pass/fail counts either way.
  */
 export async function confirmSuspectedFlaky(ctx: HunterContext, testIdValue: string): Promise<ConfirmationVerdict | null> {
   const before = ctx.tallies.get(testIdValue);
@@ -371,31 +409,26 @@ export async function confirmSuspectedFlaky(ctx: HunterContext, testIdValue: str
   }
 
   const runs = ctx.confirmationRuns ?? DEFAULT_CONFIRMATION_RUNS;
-  const runOptions: RunTestsOptions = {
-    cwd: ctx.cwd,
-    filter: filterForTestId(testIdValue),
-    ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
-    ...(ctx.childEnv ? { env: ctx.childEnv } : {}),
-  };
-  let passed = 0;
-  let failed = 0;
-  let notRun = 0;
-  for (let i = 0; i < runs; i += 1) {
-    logRoundStarted(ctx, runOptions, "confirmation", testIdValue);
-    const result = await ctx.runner.run(runOptions);
-    const infraKind = infrastructureFailureKind(result);
-    if (infraKind) throw logInfrastructureFailure(ctx, result, infraKind);
-    const matching = result.cases.find((testCase) => buildTestId(testCase) === testIdValue);
-    const status = matching ? normalizeStatus(matching.status) : null;
-    if (status === "passed") passed += 1;
-    else if (status === "failed") {
-      failed += 1;
-      ctx.tallies.record(testIdValue, "failed", matching?.message); // more evidence for the hypothesis
-    } else notRun += 1;
+  const budget = ctx.adaptiveConfirmationRuns ?? DEFAULT_ADAPTIVE_CONFIRMATION_RUNS;
+  let counts: RerunCounts = { passed: 0, failed: 0, notRun: 0 };
+  for (let i = 0; i < runs; i += 1) counts = await rerunForConfirmation(ctx, testIdValue, counts);
+
+  let adaptive = "";
+  if (counts.failed === 0 && counts.passed > 0 && budget > runs) {
+    ctx.events.write({
+      agent: "hunter",
+      task: testIdValue,
+      type: "adaptive_reruns_started",
+      detail: `not reproduced in ${runs} reruns (passed=${counts.passed} failed=0 notRun=${counts.notRun}); beforeReset passed=${before.passed} failed=${before.failed}; budget=${budget} reruns in total`,
+    });
+    let used = runs;
+    for (; used < budget && counts.failed === 0; used += 1) counts = await rerunForConfirmation(ctx, testIdValue, counts);
+    adaptive = ` adaptiveReruns=${used}/${budget}`;
   }
 
+  const { passed, failed, notRun } = counts;
   const verdict: ConfirmationVerdict = passed > 0 && failed > 0 ? "flaky" : "unstable_environment";
-  const evidence = `afterReset passed=${passed} failed=${failed} notRun=${notRun} beforeReset passed=${before.passed} failed=${before.failed} reset=${reset}`;
+  const evidence = `afterReset passed=${passed} failed=${failed} notRun=${notRun} beforeReset passed=${before.passed} failed=${before.failed} reset=${reset}${adaptive}`;
   ctx.events.write({ agent: "hunter", task: testIdValue, type: "flake_classified", detail: `verdict=${verdict} ${evidence}` });
 
   if (verdict === "flaky") {

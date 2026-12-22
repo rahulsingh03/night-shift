@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { NightShiftEvent } from "../events/EventLog.js";
 import { lastErrorMessage } from "../supervisor/Supervisor.js";
-import { buildMorningReport, writeMorningReport } from "./morningReport.js";
+import { buildMorningReport, renderMorningReport, writeMorningReport } from "./morningReport.js";
 
 function event(type: string, detail: string, task: string | null = null): NightShiftEvent {
   return { timestamp: "2026-12-22T01:00:00.000Z", agent: "supervisor", task, type, detail };
@@ -64,6 +64,28 @@ describe("morning report", () => {
     expect(report.workers.fixer.crashes).toBe(0); // a clean exit is not a crash
     expect(report.stopReason).toBe("deadline_reached");
     expect(report.runFailed).toBeNull();
+  });
+
+  it("counts soak rounds, regression checks and regressions; a regressed fix is no longer counted as fixed", () => {
+    const report = buildMorningReport("run-4", [
+      event("round_finished", "mode=full_suite seed=1 exit=0 cases=9 durationMs=5"),
+      event("round_finished", "mode=full_suite seed=2 exit=0 cases=9 durationMs=5 phase=soak"),
+      event("run_resumed", "runId=run-4"),
+      event("round_finished", "mode=full_suite seed=3 exit=0 cases=9 durationMs=5 phase=soak"),
+      event("fixed", "", "FooTest::a"),
+      event("fixed", "", "FooTest::b"),
+      event("regression_check_finished", "holds=true isolated=20/20 fullSuite=3/3 excluded=[]", "FooTest::a"),
+      event("regression_check_finished", "holds=false isolated=4/5 fullSuite=0/0 excluded=[]", "FooTest::b"),
+      event("regression_detected", "d", "FooTest::b"),
+      event("needs_human", "d", "FooTest::b"),
+    ]);
+
+    expect(report.soakRounds).toBe(2);
+    expect(report.regressionChecks).toBe(2);
+    expect(report.regressions).toEqual(["FooTest::b"]);
+    expect(report.tasks.fixed).toBe(1);
+    expect(report.tasks.needs_human).toBe(1);
+    expect(renderMorningReport(report)).toContain("- Soak rounds: 2\n- Regression checks: 2\n- Regressions: 1\n  - FooTest::b");
   });
 
   it("writes morning-report.md and .json from the run's events.jsonl", () => {

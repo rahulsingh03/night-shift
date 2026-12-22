@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -82,6 +83,22 @@ describe("QueueStore", () => {
     expect(result.state).toBe("candidate");
     expect(store.getByTestId("t1")?.notes ?? null).toBeNull();
     expect(() => store.recordHypothesis("nope", { category: "race", notes: "n" })).toThrow(QueueStoreError);
+  });
+
+  it("opens a database from before last_checked_at existed (a resumed older run)", () => {
+    store.close();
+    const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
+    const old = new DatabaseSync(dbPath);
+    old.exec("ALTER TABLE tasks DROP COLUMN last_checked_at");
+    old.exec("INSERT INTO tasks (test_id, state, updated_at) VALUES ('t1', 'fixed', '2026-01-01T00:00:00.000Z')");
+    old.close();
+
+    store = new QueueStore(dbPath);
+    const due = store.nextFixedDueForCheck(1_000)!;
+    expect(due.testId).toBe("t1");
+    store.recordFixedCheck(due.id);
+    expect(store.nextFixedDueForCheck(60_000)).toBeNull();
+    expect(store.getByTestId("t1")?.updatedAt).toBe("2026-01-01T00:00:00.000Z"); // a check is not a state change
   });
 
   it("refuses to confirm a test that is not a candidate", () => {

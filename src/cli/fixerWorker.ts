@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { loadConfig } from "../config/env.js";
-import { attemptOneFix } from "../fixer/runFixer.js";
+import { runFixerStep } from "../fixer/regressionWatch.js";
 import { isPastDeadline, loadRun } from "../supervisor/RunStore.js";
 import { buildFixerResources } from "../supervisor/buildContexts.js";
 import { WORKER_HALTED_EXIT_CODE } from "../supervisor/workerHalt.js";
@@ -52,7 +52,7 @@ async function main(): Promise<void> {
   try {
     while (!shouldStop()) {
       resources.context.queue.reclaimExpiredLeases();
-      const result = await attemptOneFix(resources.context);
+      const result = await runFixerStep(resources.context);
       if (result.outcome === "infrastructure_failure") {
         consecutiveInfra += 1;
         consecutiveConnectivity = result.infrastructureKind === "connectivity" ? consecutiveConnectivity + 1 : 0;

@@ -105,7 +105,13 @@ export class Verifier {
         ...zeroCounts,
       };
     }
+    return this.verifyRuns(testIdValue);
+  }
 
+  /** The test-running half of verify(), without the diff guard: used alone to re-check a committed fix. */
+  async verifyRuns(testIdValue: string): Promise<VerifierResult> {
+    const separatorIndex = testIdValue.lastIndexOf("::");
+    const testName = separatorIndex === -1 ? testIdValue : testIdValue.slice(separatorIndex + 2);
     const filter = testName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const isolatedTarget = this.options.isolatedRuns ?? DEFAULT_ISOLATED_RUNS;
     let isolatedPasses = 0;

@@ -24,6 +24,7 @@ async function main(): Promise<void> {
   const record = loadRun(config.runsRoot, runId);
   const resources = buildHunterResources(config, runId);
   resources.events.startHeartbeat();
+  resources.context.soak?.start();
 
   let stopRequested = false;
   const requestStop = (signal: string): void => {

@@ -3,6 +3,7 @@
  *
  *   candidate -> confirmed_flaky -> fixing -> fixed
  *                                          -> needs_human
+ *   fixed -> needs_human                (a later regression check found the fix no longer holds)
  *   candidate -> broken                 (report only, never fixed)
  *   candidate -> unstable_environment   (suspected flaky, but not reproducible after a state reset)
  *   candidate -> (ignored, not stored as a terminal state; just never promoted)

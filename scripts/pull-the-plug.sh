@@ -31,7 +31,8 @@ RUNS_ROOT="${NIGHTSHIFT_RUNS_ROOT:-runs}"
 
 echo "pull-the-plug: starting Night Shift (--fake-model, RUN_HOURS=${RUN_HOURS}) for ${WAIT_SECONDS}s before the kill..."
 
-BEFORE_RUN_IDS="$(ls "$RUNS_ROOT" 2>/dev/null | sort || true)"
+# Only run-* folders: the runs folder also holds night-shift.log, shared by all runs.
+BEFORE_RUN_IDS="$(ls "$RUNS_ROOT" 2>/dev/null | grep '^run-' | sort || true)"
 
 npm run nightshift -- --fake-model >/tmp/nightshift-pull-the-plug.log 2>&1 &
 NS_PID=$!
@@ -53,7 +54,7 @@ pkill -9 -f "fixerWorker" 2>/dev/null || true
 wait "$NS_PID" 2>/dev/null || true
 sleep 1
 
-AFTER_RUN_IDS="$(ls "$RUNS_ROOT" 2>/dev/null | sort || true)"
+AFTER_RUN_IDS="$(ls "$RUNS_ROOT" 2>/dev/null | grep '^run-' | sort || true)"
 RUN_ID="$(comm -13 <(printf '%s\n' "$BEFORE_RUN_IDS") <(printf '%s\n' "$AFTER_RUN_IDS") | head -n1)"
 
 if [ -z "$RUN_ID" ]; then

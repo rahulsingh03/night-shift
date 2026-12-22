@@ -1,6 +1,5 @@
-import { appendFileSync, mkdirSync } from "node:fs";
-import { join } from "node:path";
 import type { EventInput, EventLog } from "../events/EventLog.js";
+import { appendHumanLog, humanLogPath } from "../events/humanLog.js";
 import { redactSecrets } from "../testrunner/spawnWithTimeout.js";
 import { isPastDeadline, markRunStopped, recordActiveTime, type RunRecord } from "./RunStore.js";
 import type { SpendLedger } from "./spendLedger.js";
@@ -166,18 +165,7 @@ export class Supervisor {
   /** Writes an event to events.jsonl and mirrors it as one line in runs/night-shift.log. */
   private record(event: EventInput): void {
     const written = this.options.events.write(event);
-    const logPath = this.options.logPath ?? join(this.options.runsRoot, "night-shift.log");
-    try {
-      mkdirSync(this.options.runsRoot, { recursive: true });
-      const oneLine = written.detail
-        .split("\n")
-        .map((line) => line.trim())
-        .filter((line) => line.length > 0)
-        .join(" | ");
-      appendFileSync(logPath, `${written.timestamp} run=${this.options.runId} ${written.type} ${oneLine}\n`, "utf8");
-    } catch {
-      // the human log is a convenience; events.jsonl (already written) is the record of truth
-    }
+    appendHumanLog(this.options.logPath ?? humanLogPath(this.options.runsRoot), this.options.runId, written);
   }
 
   /** Persists active time, then checks deadline and budget, without waiting for the next poll tick. Exposed for tests. */

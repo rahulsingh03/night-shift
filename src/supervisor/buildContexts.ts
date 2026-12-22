@@ -7,6 +7,8 @@ import type { FixerContext } from "../fixer/runFixer.js";
 import { FakeHunterAgent, RealHunterAgent } from "../hunter/HunterAgent.js";
 import type { HunterContext } from "../hunter/runHunter.js";
 import { HunterTallyStore } from "../hunter/HunterTallyStore.js";
+import { SoakMonitor } from "../hunter/soak.js";
+import { humanLogPath } from "../events/humanLog.js";
 import { QueueStore } from "../queue/QueueStore.js";
 import { selectAdapter } from "../adapters/selectAdapter.js";
 import type { TestFrameworkAdapter } from "../adapters/types.js";
@@ -75,7 +77,16 @@ export function buildHunterResources(config: NightShiftConfig, runId: string): H
         maxTokensPerTask: config.maxTokensPerTask,
       });
 
+  const soak = new SoakMonitor({
+    queue,
+    tallies,
+    events,
+    eventsPath: paths.eventsPath,
+    logPath: humanLogPath(config.runsRoot),
+    runId,
+  });
   const context: HunterContext = {
+    soak,
     runner,
     cwd: paths.hunterAppPath,
     queue,
@@ -109,6 +120,7 @@ export function buildHunterResources(config: NightShiftConfig, runId: string): H
     spendLedger,
     context,
     close: () => {
+      soak.stop();
       queue.close();
       tallies.close();
       events.stopHeartbeat();
