@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { createConnection } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig, NIGHTSHIFT_PACKAGE_ROOT, type NightShiftConfig } from "../config/env.js";
 import { loadRepoDotenv } from "../config/loadDotenv.js";
+import { redisPing } from "../supervisor/redisPing.js";
 import { redactSecrets } from "../testrunner/spawnWithTimeout.js";
 
 export interface DoctorCheck {
@@ -57,30 +57,10 @@ function defaultRunCommand(command: string, args: readonly string[], env?: Reado
   return { status: result.status, output: `${result.stdout ?? ""}${result.stderr ?? ""}`.trim() };
 }
 
-function defaultRedisPing(host: string, port: number): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const socket = createConnection({ host, port });
-    let reply = "";
-    socket.setTimeout(5_000, () => {
-      socket.destroy();
-      reject(new Error(`timed out connecting to ${host}:${port}`));
-    });
-    socket.on("connect", () => socket.write("PING\r\n"));
-    socket.on("data", (chunk) => {
-      reply += chunk.toString("utf8");
-      if (reply.includes("\r\n")) {
-        socket.end();
-        resolve(reply.trim());
-      }
-    });
-    socket.on("error", reject);
-  });
-}
-
 export const DEFAULT_DOCTOR_DEPS: DoctorDeps = {
   nodeVersion: process.version,
   runCommand: defaultRunCommand,
-  redisPing: defaultRedisPing,
+  redisPing,
   mysqlProbeScript: join(NIGHTSHIFT_PACKAGE_ROOT, "php", "doctor-mysql-probe.php"),
 };
 

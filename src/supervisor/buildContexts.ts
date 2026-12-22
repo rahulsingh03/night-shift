@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { NightShiftConfig } from "../config/env.js";
 import { EventLog } from "../events/EventLog.js";
 import { FakeFixerAgent, RealFixerAgent } from "../fixer/FixerAgent.js";
+import { InfrastructureGate, type ProbeResult } from "../fixer/infrastructureGate.js";
 import type { FixerContext } from "../fixer/runFixer.js";
 import { FakeHunterAgent, RealHunterAgent } from "../hunter/HunterAgent.js";
 import type { HunterContext } from "../hunter/runHunter.js";
@@ -13,6 +14,8 @@ import { selectAdapter } from "../adapters/selectAdapter.js";
 import type { TestFrameworkAdapter } from "../adapters/types.js";
 import { SpendLedger } from "./spendLedger.js";
 import { runPathsFor, type RunPaths } from "./paths.js";
+import { redisPing } from "./redisPing.js";
+import { runRoleDbCanary } from "./roleDbCanary.js";
 import { resetRoleState } from "./roleStateReset.js";
 import { ensureWorktreeIntegrity, worktreeEnv } from "../workspace/isolation.js";
 import { roleEnv } from "../workspace/roleEnv.js";
@@ -119,6 +122,32 @@ export function buildHunterResources(config: NightShiftConfig, runId: string): H
   };
 }
 
+/** Asks the services the Fixer's Laravel test runs need whether they answer: the test binary, its database, Redis. */
+async function probeFixerServices(
+  config: NightShiftConfig,
+  appPath: string,
+  runner: TestFrameworkAdapter,
+  childEnv: Readonly<Record<string, string>>
+): Promise<ProbeResult> {
+  const binary = await runner.checkAvailable(appPath);
+  if (!binary.ok) return { ok: false, detail: `test binary: ${binary.detail}` };
+  const expected = worktreeEnv("fixer", config);
+  const database = await runRoleDbCanary({
+    role: "fixer",
+    appPath,
+    childEnv,
+    expectedDatabase: expected.dbDatabase,
+    expectedRedisDb: expected.redisDb,
+  });
+  if (!database.ok) return { ok: false, detail: `database: ${database.detail}` };
+  try {
+    await redisPing(config.redisHost, config.redisPort);
+  } catch (error) {
+    return { ok: false, detail: `redis: ${error instanceof Error ? error.message : String(error)}` };
+  }
+  return { ok: true, detail: "test binary, database and Redis answer" };
+}
+
 /** Builds every resource the Fixer worker process needs, for a given run and worktree. */
 export function buildFixerResources(config: NightShiftConfig, runId: string, baseCommit: string, workerId = "fixer"): FixerResources {
   const paths = runPathsFor(config, runId);
@@ -154,6 +183,10 @@ export function buildFixerResources(config: NightShiftConfig, runId: string, bas
     cheatPatterns: runner.cheatPatterns(),
     childEnv,
     baseline: { cachePath: paths.fixerBaselinePath },
+    // Laravel targets only, like the startup canary: nothing else here can say whether a database is up.
+    ...(runner.name === "pest" && existsSync(join(paths.fixerAppPath, "artisan"))
+      ? { infrastructure: new InfrastructureGate(() => probeFixerServices(config, paths.fixerAppPath, runner, childEnv)) }
+      : {}),
     preservedPaths: config.targetClonePaths,
     ensureWorkspaceIntegrity: (integrityOptions) => {
       const repaired = [

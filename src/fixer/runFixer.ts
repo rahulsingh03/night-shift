@@ -7,7 +7,8 @@ import type { QueueStore } from "../queue/QueueStore.js";
 import type { TaskRecord } from "../queue/types.js";
 import type { InfrastructureFailureKind } from "../testrunner/infrastructureFailure.js";
 import { Verifier } from "../verifier/Verifier.js";
-import { infrastructureEvidence } from "../testrunner/infrastructureFailure.js";
+import { ignoredFlakyField } from "../verifier/ignoredFlaky.js";
+import { infrastructureEvidence, isEnvironmentFailure } from "../testrunner/infrastructureFailure.js";
 import { ensureSuiteBaseline, loadCachedBaseline } from "../verifier/baseline.js";
 import {
   abandonFixAttempt,
@@ -20,6 +21,7 @@ import {
 import { ORDER_CHECK_SEEDS } from "../hunter/classify.js";
 import { classToFilePath, DEFAULT_PSR4_MAPPINGS, type Psr4Mapping } from "./classFilePath.js";
 import type { FixerAgent } from "./FixerAgent.js";
+import type { InfrastructureGate } from "./infrastructureGate.js";
 
 export const MAX_FIX_ATTEMPTS = 3;
 
@@ -61,6 +63,8 @@ export interface FixerContext {
   readonly baseline?: { readonly cachePath: string; readonly runs?: number; readonly seedBase?: number };
   /** Overrides for the regression watch (fixer/regressionWatch.ts): 30 minutes, 20 isolated and 3 full-suite runs. */
   readonly regressionWatch?: { readonly intervalMs?: number; readonly isolatedRuns?: number; readonly fullSuiteRuns?: number };
+  /** Asks the services themselves whether a failure is an outage; omitted: every environment-level failure is one. */
+  readonly infrastructure?: InfrastructureGate;
 }
 
 type BaselineResolution =
@@ -110,22 +114,32 @@ async function resolveBaseline(ctx: FixerContext, task: TaskRecord): Promise<Bas
 }
 
 /**
- * An attempt that never got to test the fix. It uses an attempt like any other, so a task that keeps
- * hitting one leaves the queue for a human instead of blocking the Fixer or halting it.
+ * An attempt that never got to test the fix. In an outage the task goes back untouched, attempt
+ * included, and the caller waits. A failure tied to the task (a timeout, say) uses an attempt like
+ * any other, so a task that keeps hitting one leaves the queue instead of blocking the Fixer.
  */
-function finishInfrastructureFailure(
+async function finishInfrastructureFailure(
   ctx: FixerContext,
   task: TaskRecord,
   detail: string,
-  kind: InfrastructureFailureKind | undefined,
+  kind: InfrastructureFailureKind = "runner",
   eventDetail: string = `attempt=${task.attempts}/${MAX_FIX_ATTEMPTS} reason=infrastructure_failure ${detail}`
-): FixAttemptResult {
+): Promise<FixAttemptResult> {
+  const { outage, reason } = ctx.infrastructure
+    ? await ctx.infrastructure.judge(task.id, kind)
+    : { outage: isEnvironmentFailure(kind), reason: kind };
+  if (outage) {
+    ctx.queue.returnToQueueKeepingAttempt(task.id, ctx.workerId);
+    const outageDetail = `attempt not used, task back in the queue (${reason}); ${eventDetail}`;
+    ctx.events.write({ agent: "fixer", task: task.testId, type: "infrastructure_failure", detail: outageDetail });
+    return { outcome: "waiting_for_infrastructure", testId: task.testId, detail: reason, infrastructureKind: kind };
+  }
   const notes = `infrastructure_failure: ${detail}`;
   const outcome = task.attempts >= MAX_FIX_ATTEMPTS ? "needs_human" : "infrastructure_failure";
   if (outcome === "needs_human") ctx.queue.markNeedsHuman(task.id, ctx.workerId, notes);
   else ctx.queue.returnToQueue(task.id, ctx.workerId, notes);
   ctx.events.write({ agent: "fixer", task: task.testId, type: outcome, detail: eventDetail });
-  return { outcome, testId: task.testId, detail, ...(kind ? { infrastructureKind: kind } : {}) };
+  return { outcome, testId: task.testId, detail, infrastructureKind: kind };
 }
 
 /**
@@ -154,7 +168,15 @@ function abandonAndCheck(ctx: FixerContext, task: TaskRecord, branch: string): v
   checkIntegrity(ctx, task.testId, "after reset");
 }
 
-export type FixOutcome = "fixed" | "needs_human" | "retrying" | "no_task" | "no_source_file" | "infrastructure_failure";
+export type FixOutcome =
+  | "fixed"
+  | "needs_human"
+  | "retrying"
+  | "no_task"
+  | "no_source_file"
+  | "infrastructure_failure"
+  /** An outage: the task kept its attempt, and nothing should be claimed until the services are back. */
+  | "waiting_for_infrastructure";
 
 export interface FixAttemptResult {
   readonly outcome: FixOutcome;
@@ -229,6 +251,7 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
     ...(ctx.verifierOptions?.fullSuiteRuns !== undefined ? { fullSuiteRuns: ctx.verifierOptions.fullSuiteRuns } : {}),
     ...(ctx.childEnv ? { env: ctx.childEnv } : {}),
     ...(baseline.knownBroken ? { knownBroken: baseline.knownBroken } : {}),
+    ignoredFlaky: () => ctx.queue.listKnownFlaky(),
     // The test orders that exposed an order-dependent test must be among those its fix is checked on.
     ...(task.category === "order_dependent" ? { fullSuiteSeedBase: ORDER_CHECK_SEEDS[0] } : {}),
   });
@@ -243,7 +266,7 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
     agent: "fixer",
     task: task.testId,
     type: "verified",
-    detail: `ok=${verdict.ok} ${counts}${baselineReport}${failureReport}`,
+    detail: `ok=${verdict.ok} ${counts} ${ignoredFlakyField(verdict.ignoredFlaky ?? [])}${baselineReport}${failureReport}`,
   });
 
   if (verdict.ok) {

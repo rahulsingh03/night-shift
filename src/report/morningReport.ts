@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { NightShiftEvent } from "../events/EventLog.js";
+import { parseIgnoredFlaky } from "../verifier/ignoredFlaky.js";
 
 export const REPORT_ROLES = ["hunter", "fixer"] as const;
 export type ReportRole = (typeof REPORT_ROLES)[number];
@@ -25,6 +26,8 @@ export interface MorningReport {
   /** Completed re-checks of fixed tests, and the tests whose fix no longer held. */
   readonly regressionChecks: number;
   readonly regressions: readonly string[];
+  /** Known-flaky tests whose failures were ignored while judging some other test's fix. */
+  readonly ignoredFlaky: readonly string[];
   /** Tasks per terminal-ish outcome event, counted once per test. A regressed fix counts as needs_human, not fixed. */
   readonly tasks: Readonly<Record<"confirmed_flaky" | "fixed" | "needs_human" | "marked_broken" | "marked_unstable_environment", number>>;
 }
@@ -70,6 +73,9 @@ export function buildMorningReport(runId: string, events: readonly NightShiftEve
     soakRounds: events.filter((e) => e.type === "round_finished" && e.detail.includes("mode=full_suite") && e.detail.endsWith("phase=soak")).length,
     regressionChecks: events.filter((e) => e.type === "regression_check_finished").length,
     regressions: [...regressed].filter((task) => task !== null),
+    ignoredFlaky: [...new Set(events.filter((e) => e.type === "verified").flatMap((e) => parseIgnoredFlaky(e.detail)))].sort((a, b) =>
+      a.localeCompare(b)
+    ),
     tasks: {
       confirmed_flaky: distinctTasks("confirmed_flaky"),
       fixed: [...tasksWith("fixed")].filter((task) => !regressed.has(task)).length,
@@ -105,6 +111,11 @@ export function renderMorningReport(report: MorningReport): string {
     `- Needs a human: ${report.tasks.needs_human}`,
     `- Broken (report only): ${report.tasks.marked_broken}`,
     `- Unstable environment (report only): ${report.tasks.marked_unstable_environment}`,
+    "",
+    "## Flaky tests ignored while judging fixes",
+    "",
+    `ignoredFlaky: ${report.ignoredFlaky.length}`,
+    ...report.ignoredFlaky.map((task) => `- ${task}`),
     "",
     "## Soak and regression watch",
     "",

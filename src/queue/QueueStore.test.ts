@@ -198,6 +198,38 @@ describe("QueueStore", () => {
     expect(reclaimed?.attempts).toBe(2);
   });
 
+  it("returnToQueueKeepingAttempt releases the task as if it had never been claimed, notes included", () => {
+    store.registerCandidate("t1");
+    store.confirmFlaky("t1", { flakeRate: 0.2, category: "time", notes: "[hypothesis] n" });
+    const claimed = store.claimForFixing("fixer-1", 30_000)!;
+
+    expect(store.returnToQueueKeepingAttempt(claimed.id, "fixer-1")).toMatchObject({
+      state: "confirmed_flaky",
+      attempts: 0,
+      claimedBy: null,
+      leaseExpiresAt: null,
+      notes: "[hypothesis] n",
+    });
+  });
+
+  it("listKnownFlaky: confirmed_flaky, needs_human and order_dependent tests only", () => {
+    const ids = ["broken", "candidate", "fixed", "human", "ordered", "queued", "unstable"];
+    for (const id of ids) store.registerCandidate(id);
+    store.markBroken("broken", "n");
+    store.markUnstableEnvironment("unstable", "n");
+    const confirm = (id: string, category: "race" | "order_dependent"): void => {
+      store.confirmFlaky(id, { flakeRate: 0.1, category, notes: "n" });
+    };
+    confirm("fixed", "race");
+    store.markFixed(store.claimForFixing("f", 30_000)!.id, "f");
+    confirm("human", "race");
+    store.markNeedsHuman(store.claimForFixing("f", 30_000)!.id, "f", "n");
+    confirm("ordered", "order_dependent");
+    confirm("queued", "race");
+
+    expect(store.listKnownFlaky()).toEqual(["human", "ordered", "queued"]);
+  });
+
   it("renews a lease only for the worker that holds it", () => {
     store.registerCandidate("t1");
     store.confirmFlaky("t1", { flakeRate: 0.2, category: "time", notes: "n" });

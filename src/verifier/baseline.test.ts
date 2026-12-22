@@ -120,6 +120,37 @@ describe("Verifier full-suite stage with a known_broken baseline", () => {
     expect(verdict.detail).toContain(TARGET);
   });
 
+  it.each([
+    ["with a baseline", { knownBroken }],
+    ["without one", {}],
+  ])("ignores other known-flaky tests, reporting only the ones that failed (%s)", async (_name, baseline) => {
+    const runner = new ScriptedRunner([["Other::fine"], []]);
+    const ignoredFlaky = (): string[] => ["Other::fine", "Other::did not fail"];
+    const verdict = await new Verifier({ runner, cwd: "/x", isolatedRuns: 1, fullSuiteRuns: 2, ignoredFlaky, ...baseline }).verify(TARGET, before, after);
+
+    expect(verdict).toMatchObject({ ok: true, fullSuitePasses: 2, ignoredFlaky: ["Other::fine"], knownBrokenExcluded: [] });
+  });
+
+  it("never ignores the test being fixed, nor a failure that is not on the list", async () => {
+    for (const failure of [TARGET, "Env::needs s3"]) {
+      const runner = new ScriptedRunner([["Other::fine", failure]]);
+      const ignoredFlaky = (): string[] => [TARGET, "Other::fine"];
+      const verdict = await new Verifier({ runner, cwd: "/x", isolatedRuns: 1, fullSuiteRuns: 1, knownBroken: [], ignoredFlaky }).verify(TARGET, before, after);
+
+      expect(verdict).toMatchObject({ ok: false, reason: "full_suite_run_failed", ignoredFlaky: ["Other::fine"] });
+      expect(verdict.detail).toContain(`1 failure(s) outside known_broken: ${failure}`);
+    }
+  });
+
+  it("uses the queue as it is at each run, and still reports a known_broken test as known_broken", async () => {
+    const runner = new ScriptedRunner([[], ["Env::needs s3", "Other::fine"]]);
+    // confirmed flaky only while the fix is being verified
+    const ignoredFlaky = (): string[] => (runner.calls.length >= 3 ? ["Other::fine", "Env::needs s3"] : []);
+    const verdict = await new Verifier({ runner, cwd: "/x", isolatedRuns: 1, fullSuiteRuns: 2, knownBroken, ignoredFlaky }).verify(TARGET, before, after);
+
+    expect(verdict).toMatchObject({ ok: true, ignoredFlaky: ["Other::fine"], knownBrokenExcluded: ["Env::needs s3"] });
+  });
+
   it("without a baseline keeps the strict rule: any non-zero full-suite exit fails", async () => {
     const runner = new ScriptedRunner([knownBroken]);
     const verdict = await new Verifier({ runner, cwd: "/x", isolatedRuns: 1, fullSuiteRuns: 1 }).verify(TARGET, before, after);

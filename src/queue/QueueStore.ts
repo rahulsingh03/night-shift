@@ -302,6 +302,20 @@ export class QueueStore {
     return this.transitionById(id, "fixing", "confirmed_flaky", workerId, { notes });
   }
 
+  /** fixing -> confirmed_flaky without using up the attempt (an outage stopped it). Clears the lease, keeps the notes. */
+  returnToQueueKeepingAttempt(id: number, workerId: string): TaskRecord {
+    const attempts = Math.max(0, (this.getById(id)?.attempts ?? 1) - 1);
+    return this.transitionById(id, "fixing", "confirmed_flaky", workerId, { attempts });
+  }
+
+  /** Tests whose own failures say nothing about another test's fix: confirmed_flaky, order_dependent or needs_human. */
+  listKnownFlaky(): string[] {
+    const rows = this.get(
+      `SELECT test_id FROM tasks WHERE state IN ('confirmed_flaky', 'needs_human') OR category = 'order_dependent' ORDER BY test_id`
+    ).all() as unknown as { test_id: string }[];
+    return rows.map((row) => row.test_id);
+  }
+
   /** The fixed task longest without a check, if it was fixed (or last checked) at least intervalMs ago. */
   nextFixedDueForCheck(intervalMs: number): TaskRecord | null {
     const dueBefore = new Date(this.clock().getTime() - intervalMs).toISOString();

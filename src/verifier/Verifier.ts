@@ -34,6 +34,8 @@ export interface VerifierResult {
    * from the verdict, for the report. Empty when no baseline was given or none of them failed.
    */
   readonly knownBrokenExcluded?: readonly string[];
+  /** Tests known to be flaky (VerifierOptions.ignoredFlaky) that failed in the full-suite stage and were ignored. */
+  readonly ignoredFlaky?: readonly string[];
 }
 
 export interface VerifierOptions {
@@ -57,9 +59,19 @@ export interface VerifierOptions {
    * every full-suite run must exit 0.
    */
   readonly knownBroken?: readonly string[];
+  /**
+   * Other tests known to fail on their own: a full-suite run whose only failures are these (or
+   * known_broken) passes. The test being fixed is never ignored, even if listed. Asked again at each
+   * failing run, because the Hunter keeps confirming tests while a fix is being verified.
+   */
+  readonly ignoredFlaky?: () => readonly string[];
 }
 
 const MAX_LISTED_FAILURES = 10;
+
+function sorted(names: ReadonlySet<string>): string[] {
+  return [...names].sort((a, b) => a.localeCompare(b));
+}
 
 function infrastructureResult(
   result: TestRunResult,
@@ -165,6 +177,7 @@ export class Verifier {
     const seedBase = this.options.fullSuiteSeedBase ?? DEFAULT_FULL_SUITE_SEED_BASE;
     const knownBroken = this.options.knownBroken ? new Set(this.options.knownBroken.filter((id) => id !== testIdValue)) : null;
     const knownBrokenExcluded = new Set<string>();
+    const ignoredFlaky = new Set<string>();
     let fullSuitePasses = 0;
     for (let i = 0; i < fullSuiteTarget; i += 1) {
       const result = await this.options.runner.run({
@@ -184,8 +197,13 @@ export class Verifier {
       }
       const failing = [...failingTestIds(result.cases)];
       for (const id of failing) if (knownBroken?.has(id)) knownBrokenExcluded.add(id);
-      const unexpected = knownBroken ? failing.filter((id) => !knownBroken.has(id)) : [];
-      const passed = knownBroken ? unexpected.length === 0 : result.exitCode === 0;
+      const notBroken = failing.filter((id) => !knownBroken?.has(id));
+      const flakyNow = new Set(notBroken.length > 0 ? this.options.ignoredFlaky?.() : []);
+      flakyNow.delete(testIdValue);
+      for (const id of notBroken) if (flakyNow.has(id)) ignoredFlaky.add(id);
+      const unexpected = notBroken.filter((id) => !flakyNow.has(id));
+      // Without a baseline the exit code decides, unless every failure behind it is an ignored one.
+      const passed = knownBroken ? unexpected.length === 0 : result.exitCode === 0 || (failing.length > 0 && unexpected.length === 0);
       if (passed) {
         fullSuitePasses += 1;
       } else {
@@ -200,7 +218,8 @@ export class Verifier {
           isolatedPasses,
           fullSuiteRuns: i + 1,
           fullSuitePasses,
-          knownBrokenExcluded: [...knownBrokenExcluded].sort((a, b) => a.localeCompare(b)),
+          knownBrokenExcluded: sorted(knownBrokenExcluded),
+          ignoredFlaky: sorted(ignoredFlaky),
         };
       }
     }
@@ -211,7 +230,8 @@ export class Verifier {
       isolatedPasses,
       fullSuiteRuns: fullSuiteTarget,
       fullSuitePasses,
-      knownBrokenExcluded: [...knownBrokenExcluded].sort((a, b) => a.localeCompare(b)),
+      knownBrokenExcluded: sorted(knownBrokenExcluded),
+      ignoredFlaky: sorted(ignoredFlaky),
     };
   }
 }

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { NightShiftEvent } from "../events/EventLog.js";
 import { lastErrorMessage } from "../supervisor/Supervisor.js";
+import { ignoredFlakyField, parseIgnoredFlaky } from "../verifier/ignoredFlaky.js";
 import { buildMorningReport, renderMorningReport, writeMorningReport } from "./morningReport.js";
 
 function event(type: string, detail: string, task: string | null = null): NightShiftEvent {
@@ -64,6 +65,21 @@ describe("morning report", () => {
     expect(report.workers.fixer.crashes).toBe(0); // a clean exit is not a crash
     expect(report.stopReason).toBe("deadline_reached");
     expect(report.runFailed).toBeNull();
+  });
+
+  it("lists each flaky test ignored while judging fixes once, whatever characters its name has", () => {
+    const awkward = 'FooTest::it lists drops, "live" [first]';
+    const verified = (names: string[]): NightShiftEvent => event("verified", `ok=true reason=none ${ignoredFlakyField(names)} knownBroken=0 excluded=[]`, "FooTest::x");
+    const report = buildMorningReport("run-5", [
+      verified(["FooTest::b", awkward]),
+      verified(["FooTest::b"]),
+      verified([]),
+      event("verified", "ok=true reason=none knownBroken=0 excluded=[]", "FooTest::x"), // from an older version
+    ]);
+
+    expect(report.ignoredFlaky).toEqual(["FooTest::b", awkward]);
+    expect(renderMorningReport(report)).toContain(`ignoredFlaky: 2\n- FooTest::b\n- ${awkward}\n`);
+    expect(parseIgnoredFlaky(`${ignoredFlakyField(["FooTest::b", awkward]).slice(0, -5)}… [truncated 9 chars]`)).toEqual(["FooTest::b"]);
   });
 
   it("counts soak rounds, regression checks and regressions; a regressed fix is no longer counted as fixed", () => {

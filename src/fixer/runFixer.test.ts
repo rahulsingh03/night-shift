@@ -8,7 +8,9 @@ import { ORDER_CHECK_SEEDS } from "../hunter/classify.js";
 import { QueueStore } from "../queue/QueueStore.js";
 import { PestRunner } from "../testrunner/PestRunner.js";
 import { resolvePinnedCommit } from "../workspace/isolation.js";
+import type { TestRunResult } from "../testrunner/types.js";
 import { FakeFixerAgent, type FixerAgent } from "./FixerAgent.js";
+import { InfrastructureGate } from "./infrastructureGate.js";
 import { attemptOneFix, MAX_FIX_ATTEMPTS, type FixerContext } from "./runFixer.js";
 
 // Test-only helper for a fixture repo; same PATH-by-design reasoning as other gitOps-adjacent tests.
@@ -263,6 +265,87 @@ describe("attemptOneFix", () => {
     const pinned = git(["rev-parse", "HEAD"], worktreePath);
     await attemptOneFix(baseContext(new FakeFixerAgent(), 0, { runner, baseCommit: pinned, verifierOptions: { isolatedRuns: 1, fullSuiteRuns: 5 } }));
     expect(seeds).toEqual([...ORDER_CHECK_SEEDS]);
+  });
+
+  describe("other known-flaky tests and outages", () => {
+    const TARGET = "FooTest::it is flaky";
+    const result = (failing: readonly string[], output = ""): TestRunResult => ({
+      exitCode: failing.length > 0 || output !== "" ? 1 : 0,
+      timedOut: false,
+      cases: ["it is flaky", "queued", "ordered", "human", "new"].map((name) => ({
+        classname: "FooTest",
+        name,
+        status: failing.includes(name) ? ("failed" as const) : ("passed" as const),
+      })),
+      output,
+      stderr: "",
+      durationMs: 1,
+      command: "fake",
+    });
+    const runnerOf = (respond: (fullSuite: boolean) => TestRunResult): FixerContext["runner"] => ({
+      run: (options) => Promise.resolve(respond(options.filter === undefined)),
+    });
+    const logged = (type: string): { task: string; detail: string }[] =>
+      readFileSync(join(root, "runs", "r1", "events.jsonl"), "utf8")
+        .split("\n")
+        .filter((line) => line.length > 0)
+        .map((line) => JSON.parse(line) as { type: string; task: string; detail: string })
+        .filter((e) => e.type === type);
+    const connectionRefused = runnerOf(() => result(["it is flaky"], "SQLSTATE[HY000] [2002] Connection refused"));
+
+    function fillQueue(): void {
+      const confirm = (store: QueueStore, name: string, category: "race" | "order_dependent"): void => {
+        store.registerCandidate(`FooTest::${name}`);
+        store.confirmFlaky(`FooTest::${name}`, { flakeRate: 0.1, category, notes: "n" });
+      };
+      const target = queue.claimForFixing("setup", 60_000)!; // the only claimable task so far
+      confirm(queue, "human", "race");
+      queue.markNeedsHuman(queue.claimForFixing("setup", 60_000)!.id, "setup", "n");
+      queue.returnToQueueKeepingAttempt(target.id, "setup");
+      // Confirmed an hour later, so the target is always claimed first.
+      const later = new QueueStore(join(root, "queue.sqlite"), { clock: () => new Date(Date.now() + 3_600_000) });
+      confirm(later, "ordered", "order_dependent");
+      confirm(later, "queued", "race");
+      later.close();
+    }
+
+    it("accepts a fix when only queued, order-dependent or needs_human tests fail in the full suite, and logs them", async () => {
+      fillQueue();
+      const runner = runnerOf((fullSuite) => result(fullSuite ? ["queued", "ordered", "human"] : []));
+      expect(await attemptOneFix(baseContext(new FakeFixerAgent(), 0, { runner }))).toMatchObject({ outcome: "fixed", testId: TARGET });
+      expect(logged("verified")[0]!.detail).toContain('ignoredFlaky=["FooTest::human","FooTest::ordered","FooTest::queued"]');
+    });
+
+    it.each(["it is flaky", "new"])("still rejects the fix when %j fails in the full suite", async (name) => {
+      fillQueue();
+      const runner = runnerOf((fullSuite) => result(fullSuite ? ["queued", name] : []));
+      const attempt = await attemptOneFix(baseContext(new FakeFixerAgent(), 0, { runner }));
+      expect(attempt).toMatchObject({ outcome: "retrying", testId: TARGET });
+      expect(attempt.detail).toContain("full_suite_run_failed");
+    });
+
+    it("a database outage never uses an attempt: the task is released with its notes, however often it happens", async () => {
+      const infrastructure = new InfrastructureGate(() => Promise.resolve({ ok: false, detail: "database: Connection refused" }));
+      for (let i = 0; i < MAX_FIX_ATTEMPTS + 2; i += 1) {
+        const attempt = await attemptOneFix(baseContext(new FakeFixerAgent(), 0, { runner: connectionRefused, infrastructure }));
+        expect(attempt).toMatchObject({ outcome: "waiting_for_infrastructure", detail: "connectivity: database: Connection refused" });
+        expect(queue.getByTestId(TARGET)).toMatchObject({ state: "confirmed_flaky", attempts: 0, claimedBy: null, leaseExpiresAt: null, notes: "two writers race" });
+      }
+      expect(logged("infrastructure_failure")[0]!.detail).toContain("attempt not used");
+      // the services are back: the first attempt is still attempt 1
+      await attemptOneFix(baseContext(new FakeFixerAgent(), 0));
+      expect(logged("claimed").at(-1)!.detail).toBe("attempt 1/3");
+    });
+
+    it("connection errors in one test's output while the services are up do use attempts, so it cannot loop forever", async () => {
+      const infrastructure = new InfrastructureGate(() => Promise.resolve({ ok: true, detail: "all answer" }));
+      const outcomes: string[] = [];
+      for (let i = 0; i < MAX_FIX_ATTEMPTS + 1; i += 1) {
+        outcomes.push((await attemptOneFix(baseContext(new FakeFixerAgent(), 0, { runner: connectionRefused, infrastructure }))).outcome);
+      }
+      expect(outcomes).toEqual(["waiting_for_infrastructure", "infrastructure_failure", "infrastructure_failure", "needs_human"]);
+      expect(queue.getByTestId(TARGET)?.notes).toMatch(/^infrastructure_failure: /);
+    });
   });
 
   it("logs a failure's error text once, cut to 5 lines; retrying and needs_human point to that event", async () => {
