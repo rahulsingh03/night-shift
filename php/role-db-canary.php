@@ -77,7 +77,14 @@ try {
 
     $dsn = sprintf('mysql:host=%s;port=%s', (string) $connection['host'], (string) $connection['port']);
     $pdo = new PDO($dsn, (string) ($connection['username'] ?? ''), $password, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
-    $pdo->exec('CREATE DATABASE IF NOT EXISTS `' . $expectedDatabase . '`');
+    // Every SQL string here is a constant (php:S2077): a database name cannot be a placeholder, so
+    // it is bound as a parameter into a user variable, quoted as an identifier server-side, and run
+    // through a server-side prepared statement. The name is also already restricted to [A-Za-z0-9_].
+    $pdo->prepare('SET @nightshift_db = ?')->execute([$expectedDatabase]);
+    $pdo->exec("SET @nightshift_ddl = CONCAT('CREATE DATABASE IF NOT EXISTS `', REPLACE(@nightshift_db, '`', '``'), '`')");
+    $pdo->exec('PREPARE nightshift_create_db FROM @nightshift_ddl');
+    $pdo->exec('EXECUTE nightshift_create_db');
+    $pdo->exec('DEALLOCATE PREPARE nightshift_create_db');
     $pdo = null;
 
     $app['db']->purge($default);
