@@ -27,6 +27,21 @@ export interface SpendRecord {
  * trade-off is documented rather than overclaimed; for a long-running hunt that polls every few
  * seconds and caps spend in single-digit dollars, the overshoot is bounded and small.
  */
+function usd(amount: number): string {
+  return `$${amount.toFixed(amount !== 0 && amount < 1 ? 4 : 2)}`;
+}
+
+/**
+ * `spent=$0.4200 of $5.00`, or `spend unknown (no price for <model>; budget $5.00)` when any call was
+ * made with a model Omega has no price for: those count as $0, so the total, and the budget cap, would mislead.
+ */
+export function spendSummary(ledger: SpendLedger, maxUsd: number): string {
+  const records = ledger.readRecords();
+  const unpriced = [...new Set(records.filter((record) => !record.priced).map((record) => record.model))];
+  if (unpriced.length > 0) return `spend unknown (no price for ${unpriced.join(", ")}; budget ${usd(maxUsd)})`;
+  return `spent=${usd(records.reduce((sum, record) => sum + record.usd, 0))} of ${usd(maxUsd)}`;
+}
+
 export class SpendLedger {
   constructor(private readonly path: string) {
     mkdirSync(dirname(path), { recursive: true });

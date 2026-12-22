@@ -4,6 +4,7 @@ import type { EventLog } from "../events/EventLog.js";
 import { createReadFileTool } from "../tools/fsTools.js";
 import { logToolDenials } from "../tools/toolDenials.js";
 import { failOnRejectedKey } from "../supervisor/modelKey.js";
+import { DEFAULT_MAX_TURNS } from "../config/env.js";
 import { agentModelSettings, DEFAULT_MAX_OUTPUT_TOKENS, type ModelOutputSettings } from "../supervisor/modelOutput.js";
 import { createRecordHypothesisTool } from "../tools/queueTools.js";
 import { createRunTestsTool } from "../tools/testTools.js";
@@ -87,6 +88,8 @@ export interface RealHunterAgentOptions {
   readonly events?: EventLog;
   /** Reply size and reasoning effort; default DEFAULT_MAX_OUTPUT_TOKENS and the provider's effort. */
   readonly output?: ModelOutputSettings;
+  /** Model turns before Omega forces a final answer; default DEFAULT_MAX_TURNS (Omega's own is 8). */
+  readonly maxTurns?: number;
 }
 
 const DEFAULT_MAX_TOKENS_PER_TASK = 200_000;
@@ -143,7 +146,7 @@ export class RealHunterAgent implements HunterAgent {
       this.options.providers
     );
     const modelSettings = agentModelSettings(this.options.model, this.options.output ?? { maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS }, this.options.providers);
-    const result = await failOnRejectedKey(this.options.model, () => runAgent(spec, prompt, { ...budgetedRunOptions, run: { modelSettings } }));
+    const result = await failOnRejectedKey(this.options.model, () => runAgent(spec, prompt, { ...budgetedRunOptions, maxTurns: this.options.maxTurns ?? DEFAULT_MAX_TURNS, run: { modelSettings } }));
     this.options.spendLedger?.recordRunOutput(
       this.options.workerId ?? "hunter",
       result.modelSelection?.effective ?? this.options.model,

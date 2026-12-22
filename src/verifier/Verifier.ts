@@ -6,7 +6,7 @@ import {
   type InfrastructureFailureKind,
 } from "../testrunner/infrastructureFailure.js";
 import { testId as buildTestId } from "../testrunner/junit.js";
-import type { TestRunResult } from "../testrunner/types.js";
+import type { TestCaseResult, TestRunResult } from "../testrunner/types.js";
 import { failingTestIds } from "./baseline.js";
 import type { DiffGuardRejection } from "./diffGuard.js";
 import { checkDiffGuard } from "./diffGuard.js";
@@ -18,6 +18,8 @@ export type VerifierFailureReason =
   | "full_suite_run_failed"
   /** A test with no failure history in this run failed in a full-suite run: the fix broke something. */
   | "new_failure_outside_history"
+  /** The target errored (an exception, not an assertion) or did not run, in a run and again in its one retry. */
+  | "target_errored"
   | "test_not_found"
   /** A run never really ran the tests (DB/driver connectivity, spawn error, no cases): says nothing about the fix. */
   | "infrastructure_failure";
@@ -43,6 +45,10 @@ export interface VerifierResult {
   readonly targetPasses?: number;
   /** The target's own status in each full-suite run made: passed, failed, error, skipped, or missing (it did not run). */
   readonly targetResults?: readonly string[];
+  /** Runs repeated because the target errored or did not run (each at most once); shown as `error>passed` in targetResults. */
+  readonly targetRetries?: number;
+  /** False when the diff guard could not find the target in its source, so it checked nothing. */
+  readonly guardChecked?: boolean;
 }
 
 export interface VerifierOptions {
@@ -76,6 +82,11 @@ export interface VerifierOptions {
 
 const MAX_LISTED_FAILURES = 10;
 
+/** The target raised an error instead of finishing, or was not in the run at all: it never really executed. */
+function didNotExecute(target: TestCaseResult | undefined): boolean {
+  return target === undefined || target.status === "error";
+}
+
 function sorted(names: ReadonlySet<string>): string[] {
   return [...names].sort((a, b) => a.localeCompare(b));
 }
@@ -84,7 +95,7 @@ function infrastructureResult(
   result: TestRunResult,
   round: string,
   kind: InfrastructureFailureKind,
-  counts: Pick<VerifierResult, "isolatedRuns" | "isolatedPasses" | "fullSuiteRuns" | "fullSuitePasses">,
+  counts: Pick<VerifierResult, "isolatedRuns" | "isolatedPasses" | "fullSuiteRuns" | "fullSuitePasses" | "targetRetries">,
   env: Readonly<Record<string, string>> | undefined
 ): VerifierResult {
   return {
@@ -126,7 +137,7 @@ export class Verifier {
         ...zeroCounts,
       };
     }
-    return this.verifyRuns(testIdValue);
+    return { ...(await this.verifyRuns(testIdValue)), guardChecked: diffGuard.checked !== false };
   }
 
   /** The test-running half of verify(), without the diff guard: used alone to re-check a committed fix. */
@@ -136,48 +147,42 @@ export class Verifier {
     const filter = testName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const isolatedTarget = this.options.isolatedRuns ?? DEFAULT_ISOLATED_RUNS;
     let isolatedPasses = 0;
+    let targetRetries = 0;
     for (let i = 0; i < isolatedTarget; i += 1) {
-      const result = await this.options.runner.run({
-        cwd: this.options.cwd,
-        filter,
-        ...(this.options.timeoutMs !== undefined ? { timeoutMs: this.options.timeoutMs } : {}),
-        ...(this.options.env ? { env: this.options.env } : {}),
-      });
-      const isolatedInfraKind = infrastructureFailureKind(result);
-      if (isolatedInfraKind && !isTestNotFound(result)) {
-        return infrastructureResult(
-          result,
-          `isolated run ${i + 1}/${isolatedTarget}`,
-          isolatedInfraKind,
-          { isolatedRuns: i + 1, isolatedPasses, fullSuiteRuns: 0, fullSuitePasses: 0 },
-          this.options.env
-        );
+      const counts = { isolatedRuns: i + 1, isolatedPasses, fullSuiteRuns: 0, fullSuitePasses: 0, targetRetries };
+      const runOnce = async (): Promise<{ readonly infra?: VerifierResult; readonly target?: TestCaseResult }> => {
+        const result = await this.options.runner.run({
+          cwd: this.options.cwd,
+          filter,
+          ...(this.options.timeoutMs !== undefined ? { timeoutMs: this.options.timeoutMs } : {}),
+          ...(this.options.env ? { env: this.options.env } : {}),
+        });
+        const isolatedInfraKind = infrastructureFailureKind(result);
+        if (isolatedInfraKind && !isTestNotFound(result)) {
+          return { infra: infrastructureResult(result, `isolated run ${i + 1}/${isolatedTarget}`, isolatedInfraKind, { ...counts, targetRetries }, this.options.env) };
+        }
+        const target = result.cases.find((testCase) => buildTestId(testCase) === testIdValue);
+        return target ? { target } : {};
+      };
+      let run = await runOnce();
+      if (run.infra) return run.infra;
+      // Errored (an exception, not an assertion) or did not run at all: it never really executed. One retry.
+      if (didNotExecute(run.target)) {
+        targetRetries += 1;
+        run = await runOnce();
+        if (run.infra) return run.infra;
       }
-      const matching = result.cases.find((testCase) => buildTestId(testCase) === testIdValue);
+      const matching = run.target;
       if (!matching) {
-        return {
-          ok: false,
-          reason: "test_not_found",
-          detail: `no case matched "${testIdValue}" by --filter="${filter}".`,
-          isolatedRuns: i + 1,
-          isolatedPasses,
-          fullSuiteRuns: 0,
-          fullSuitePasses: 0,
-        };
+        return { ok: false, reason: "test_not_found", detail: `no case matched "${testIdValue}" by --filter="${filter}", twice.`, ...counts, targetRetries };
       }
       if (matching.status === "passed") {
         isolatedPasses += 1;
-      } else {
-        return {
-          ok: false,
-          reason: "isolated_run_failed",
-          detail: `isolated run ${i + 1}/${isolatedTarget} ${matching.status}: ${matching.message ?? "no message"}`,
-          isolatedRuns: i + 1,
-          isolatedPasses,
-          fullSuiteRuns: 0,
-          fullSuitePasses: 0,
-        };
+        continue;
       }
+      const why = `isolated run ${i + 1}/${isolatedTarget} ${matching.status}: ${matching.message ?? "no message"}`;
+      if (matching.status === "error") return { ok: false, reason: "target_errored", detail: `${why} (errored again on its retry)`, ...counts, targetRetries };
+      return { ok: false, reason: "isolated_run_failed", detail: why, ...counts, targetRetries };
     }
 
     const fullSuiteTarget = this.options.fullSuiteRuns ?? DEFAULT_FULL_SUITE_RUNS;
@@ -187,31 +192,45 @@ export class Verifier {
     const ignoredFlaky = new Set<string>();
     const targetResults: string[] = [];
     let fullSuitePasses = 0;
-    const report = (): Pick<VerifierResult, "knownBrokenExcluded" | "ignoredFlaky" | "targetPasses" | "targetResults"> => ({
+    const report = (): Pick<VerifierResult, "knownBrokenExcluded" | "ignoredFlaky" | "targetPasses" | "targetResults" | "targetRetries"> => ({
       knownBrokenExcluded: sorted(knownBrokenExcluded),
       ignoredFlaky: sorted(ignoredFlaky),
-      targetPasses: targetResults.filter((status) => status === "passed").length,
+      targetPasses: targetResults.filter((status) => status.endsWith("passed")).length,
       targetResults: [...targetResults],
+      targetRetries,
     });
     for (let i = 0; i < fullSuiteTarget; i += 1) {
-      const result = await this.options.runner.run({
-        cwd: this.options.cwd,
-        randomOrderSeed: seedBase + i,
-        ...(this.options.timeoutMs !== undefined ? { timeoutMs: this.options.timeoutMs } : {}),
-        ...(this.options.env ? { env: this.options.env } : {}),
-      });
-      const fullSuiteInfraKind = infrastructureFailureKind(result);
-      if (fullSuiteInfraKind) {
+      const runOnce = async (): Promise<TestRunResult | VerifierResult> => {
+        const result = await this.options.runner.run({
+          cwd: this.options.cwd,
+          randomOrderSeed: seedBase + i,
+          ...(this.options.timeoutMs !== undefined ? { timeoutMs: this.options.timeoutMs } : {}),
+          ...(this.options.env ? { env: this.options.env } : {}),
+        });
+        const fullSuiteInfraKind = infrastructureFailureKind(result);
+        if (!fullSuiteInfraKind) return result;
         return infrastructureResult(result, `full-suite run ${i + 1}/${fullSuiteTarget} seed=${seedBase + i}`, fullSuiteInfraKind, {
           isolatedRuns: isolatedTarget,
           isolatedPasses,
           fullSuiteRuns: i + 1,
           fullSuitePasses,
         }, this.options.env);
+      };
+      const targetIn = (run: TestRunResult): TestCaseResult | undefined => run.cases.find((testCase) => buildTestId(testCase) === testIdValue);
+      let attempt = await runOnce();
+      if ("ok" in attempt) return { ...attempt, ...report() };
+      let firstStatus = "";
+      // The target errored or did not run: the run says nothing about it yet. The same seed once more.
+      if (didNotExecute(targetIn(attempt))) {
+        targetRetries += 1;
+        firstStatus = `${targetIn(attempt)?.status ?? "missing"}>`;
+        attempt = await runOnce();
+        if ("ok" in attempt) return { ...attempt, ...report() };
       }
+      const result = attempt;
       // The target is judged on its own: it must pass in every run, whatever else fails around it.
-      const target = result.cases.find((testCase) => buildTestId(testCase) === testIdValue);
-      targetResults.push(target?.status ?? "missing");
+      const target = targetIn(result);
+      targetResults.push(`${firstStatus}${target?.status ?? "missing"}`);
       const others = [...failingTestIds(result.cases)].filter((id) => id !== testIdValue);
       for (const id of others) if (knownBroken?.has(id)) knownBrokenExcluded.add(id);
       const notBroken = others.filter((id) => !knownBroken?.has(id));
@@ -233,8 +252,9 @@ export class Verifier {
         ...report(),
       });
       if (target?.status !== "passed") {
-        const why = target ? `the target ${target.status}: ${target.message ?? "no message"}` : "the target did not run";
-        return failed("full_suite_run_failed", why);
+        const again = firstStatus ? ", again on its retry" : "";
+        const why = target ? `the target ${target.status}${again}: ${target.message ?? "no message"}` : `the target did not run${again}`;
+        return failed(didNotExecute(target) ? "target_errored" : "full_suite_run_failed", why);
       }
       if (newFailures.length > 0) {
         const listed = newFailures.slice(0, MAX_LISTED_FAILURES).join(", ");

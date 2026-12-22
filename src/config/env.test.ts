@@ -56,6 +56,14 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ ...BASE_ENV, TARGET_ADAPTER: "dotnet" })).toThrow(/TARGET_ADAPTER/);
   });
 
+  it("max turns default to 20 (Omega's own default is 8) and can be set from 1 to 100", () => {
+    expect(loadConfig({ ...BASE_ENV }).maxTurns).toBe(20);
+    expect(loadConfig({ ...BASE_ENV, NIGHTSHIFT_MAX_TURNS: "40" }).maxTurns).toBe(40);
+    for (const bad of ["0", "101", "2.5", "many"]) {
+      expect(() => loadConfig({ ...BASE_ENV, NIGHTSHIFT_MAX_TURNS: bad })).toThrow(/NIGHTSHIFT_MAX_TURNS must be a whole number from 1 to 100/);
+    }
+  });
+
   it("output tokens default to 16384 and reasoning effort to the provider's own; both can be set", () => {
     expect(loadConfig({ ...BASE_ENV })).toMatchObject({ maxOutputTokens: 16_384, reasoningEffort: undefined });
     const config = loadConfig({ ...BASE_ENV, NIGHTSHIFT_MAX_OUTPUT_TOKENS: "32768", NIGHTSHIFT_REASONING_EFFORT: " Low " });

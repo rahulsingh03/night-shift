@@ -2,6 +2,8 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { NightShiftEvent } from "../events/EventLog.js";
 import { parseIgnoredFlaky } from "../verifier/ignoredFlaky.js";
+import { loadRun } from "../supervisor/RunStore.js";
+import { SpendLedger, spendSummary } from "../supervisor/spendLedger.js";
 
 export const REPORT_ROLES = ["hunter", "fixer"] as const;
 export type ReportRole = (typeof REPORT_ROLES)[number];
@@ -20,6 +22,8 @@ export interface MorningReport {
   readonly stopReason: string | null;
   /** Set only when the latest session failed: a failure that was later resumed is not the run's outcome. */
   readonly runFailed: string | null;
+  /** spendSummary of the run's ledger, e.g. `spent=$0.42 of $5.00`; null when it was not read. */
+  readonly spend: string | null;
   readonly workers: Readonly<Record<ReportRole, RoleHealth>>;
   /** Full-suite rounds run while the queue was quiet. */
   readonly soakRounds: number;
@@ -42,7 +46,7 @@ function roleOf(detail: string): string | null {
  * versions only have `worker_exited clean=false` (still written next to worker_crashed, hence the
  * max rather than a sum) and `worker_restarting` (replaced by worker_restarted, never both).
  */
-export function buildMorningReport(runId: string, events: readonly NightShiftEvent[]): MorningReport {
+export function buildMorningReport(runId: string, events: readonly NightShiftEvent[], spend: string | null = null): MorningReport {
   const workers = Object.fromEntries(
     REPORT_ROLES.map((role) => {
       const mine = events.filter((e) => roleOf(e.detail) === role);
@@ -69,6 +73,7 @@ export function buildMorningReport(runId: string, events: readonly NightShiftEve
     sessions: events.filter((e) => e.type === "run_started" || e.type === "run_resumed").length,
     stopReason: latestSession.filter((e) => e.type === "run_stopped").at(-1)?.detail ?? null,
     runFailed: latestSession.filter((e) => e.type === "run_failed").at(-1)?.detail ?? null,
+    spend,
     workers,
     soakRounds: events.filter((e) => e.type === "round_finished" && e.detail.includes("mode=full_suite") && e.detail.endsWith("phase=soak")).length,
     regressionChecks: events.filter((e) => e.type === "regression_check_finished").length,
@@ -93,6 +98,7 @@ export function renderMorningReport(report: MorningReport): string {
     `Stopped: ${report.stopReason ?? "not stopped (still running or killed)"}`,
     ...(report.runFailed ? [`**Run failed:** ${report.runFailed}`] : []),
     `Sessions: ${report.sessions} (counts below cover all of them)`,
+    ...(report.spend ? [`Spend: ${report.spend}`] : []),
     "",
     "## Workers",
     "",
@@ -128,6 +134,15 @@ export function renderMorningReport(report: MorningReport): string {
   return lines.join("\n");
 }
 
+/** The run's spend against its budget (run.json), or null when the run record cannot be read. */
+function readSpend(runsRoot: string, runId: string): string | null {
+  try {
+    return spendSummary(new SpendLedger(join(runsRoot, runId, "spend.jsonl")), loadRun(runsRoot, runId).maxUsd);
+  } catch {
+    return null;
+  }
+}
+
 /** Reads runs/<runId>/events.jsonl and writes morning-report.md and morning-report.json next to it. */
 export function writeMorningReport(runsRoot: string, runId: string): MorningReport {
   const runDir = join(runsRoot, runId);
@@ -138,7 +153,7 @@ export function writeMorningReport(runsRoot: string, runId: string): MorningRepo
         .filter((line) => line.length > 0)
         .map((line) => JSON.parse(line) as NightShiftEvent)
     : [];
-  const report = buildMorningReport(runId, events);
+  const report = buildMorningReport(runId, events, readSpend(runsRoot, runId));
   writeFileSync(join(runDir, "morning-report.md"), renderMorningReport(report), "utf8");
   writeFileSync(join(runDir, "morning-report.json"), `${JSON.stringify(report, null, 2)}\n`, "utf8");
   return report;

@@ -172,6 +172,54 @@ describe("Verifier full-suite stage with a known_broken baseline", () => {
   });
 });
 
+describe("Verifier: a target run that errored or did not run is retried once; a failure is not", () => {
+  const before = "<?php\nit('it is flaky', function () {\n    expect(true)->toBeTrue();\n});\n";
+  type Status = TestCaseResult["status"] | null; // null: the target is not in the run
+  /** Plays back the target's status per call of each kind; the last one repeats. */
+  function runnerOf(isolated: readonly Status[], full: readonly Status[]): TestRunner & { calls: RunTestsOptions[] } {
+    const calls: RunTestsOptions[] = [];
+    return {
+      calls,
+      run: (options) => {
+        calls.push(options);
+        const list = options.filter ? isolated : full;
+        const n = calls.filter((c) => Boolean(c.filter) === Boolean(options.filter)).length - 1;
+        const status = list[Math.min(n, list.length - 1)] ?? null;
+        const cases = [caseFor("Other::fine", "passed"), ...(status === null ? [] : [caseFor(TARGET, status)])];
+        return Promise.resolve({ exitCode: status === "passed" ? 0 : 1, timedOut: false, cases, output: "", stderr: "", durationMs: 0, command: "pest" });
+      },
+    };
+  }
+  const verify = (runner: TestRunner) => new Verifier({ runner, cwd: "/x", isolatedRuns: 1, fullSuiteRuns: 1 }).verify(TARGET, before, before);
+
+  it.each([
+    [["error", "passed"], { ok: true, targetRetries: 1 }, 2],
+    [[null, "passed"], { ok: true, targetRetries: 1 }, 2],
+    [["error", "error"], { ok: false, reason: "target_errored", targetRetries: 1 }, 2],
+    [["error", "failed"], { ok: false, reason: "isolated_run_failed", targetRetries: 1 }, 2],
+    [[null, null], { ok: false, reason: "test_not_found", targetRetries: 1 }, 2],
+    [["failed"], { ok: false, reason: "isolated_run_failed", targetRetries: 0 }, 1],
+  ] as const)("isolated %j", async (isolated, expected, isolatedCalls) => {
+    const runner = runnerOf(isolated, ["passed"]);
+    expect(await verify(runner)).toMatchObject(expected);
+    expect(runner.calls.filter((c) => c.filter).length).toBe(isolatedCalls);
+  });
+
+  it.each([
+    [[null, "passed"], { ok: true, targetPasses: 1, targetResults: ["missing>passed"], targetRetries: 1 }],
+    [["error", "passed"], { ok: true, targetPasses: 1, targetResults: ["error>passed"], targetRetries: 1 }],
+    [["error", "error"], { ok: false, reason: "target_errored", targetPasses: 0, targetResults: ["error>error"] }],
+    [["error", "failed"], { ok: false, reason: "full_suite_run_failed", targetResults: ["error>failed"] }],
+    [["failed"], { ok: false, reason: "full_suite_run_failed", targetResults: ["failed"], targetRetries: 0 }],
+  ] as const)("full suite %j, the retry on the same seed", async (full, expected) => {
+    const runner = runnerOf(["passed"], full);
+    expect(await verify(runner)).toMatchObject(expected);
+    const seeds = runner.calls.filter((c) => !c.filter).map((c) => c.randomOrderSeed);
+    expect(new Set(seeds).size).toBe(1);
+    expect(seeds).toHaveLength(full.length);
+  });
+});
+
 describe("Verifier full-suite gate: the target judged alone, other failures by history", () => {
   const before = "<?php\nit('it is flaky', function () {\n    expect(true)->toBeTrue();\n});\n";
   const after = before.replace("toBeTrue();", "toBeTrue(); // fixed");
@@ -194,8 +242,9 @@ describe("Verifier full-suite gate: the target judged alone, other failures by h
   it("a full-suite run that does not run the target rejects the fix", async () => {
     const runner = new ScriptedRunner([[]], ["Other::fine"]);
     const verdict = await verify(runner);
-    expect(verdict).toMatchObject({ ok: false, reason: "full_suite_run_failed", targetResults: ["missing"] });
-    expect(verdict.detail).toContain("the target did not run");
+    // retried once on the same seed, then reported as never having executed
+    expect(verdict).toMatchObject({ ok: false, reason: "target_errored", targetResults: ["missing>missing"], targetRetries: 1 });
+    expect(verdict.detail).toContain("the target did not run, again on its retry");
   });
 
   it("a test with no failure history failing is a regression, listing every name (10 at most)", async () => {

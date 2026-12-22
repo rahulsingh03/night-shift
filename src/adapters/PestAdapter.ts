@@ -11,9 +11,7 @@ import type { CheatPatterns, TestFrameworkAdapter, WorkerRole } from "./types.js
  * so a nested closure inside the body does not end the match early.
  */
 function extractPestTestBody(source: string, testName: string): string | null {
-  const escapedName = testName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const pestCallPattern = new RegExp(`it\\(\\s*(['"])${escapedName}\\1`);
-  const match = pestCallPattern.exec(source);
+  const match = findPestCall(source, testName);
   if (!match) return null;
 
   const braceOpen = source.indexOf("{", match.index);
@@ -24,16 +22,39 @@ function extractPestTestBody(source: string, testName: string): string | null {
     if (source[i] === "{") depth += 1;
     else if (source[i] === "}") {
       depth -= 1;
-      if (depth === 0) return source.slice(braceOpen, i + 1);
+      // Up to the end of the statement, so a call chained after the closure (a skip, say) counts too.
+      if (depth === 0) {
+        const end = source.indexOf(";", i);
+        return source.slice(braceOpen, end === -1 ? i + 1 : end + 1);
+      }
     }
   }
   return null; // unbalanced braces; treat as not found rather than guessing
 }
 
+const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * The test's call in the source, by the name Pest reports: `it('does x')` is reported as "it does x",
+ * `test('does x')` as "does x". A dataset suffix (` with data set "..."`, ` with (...)`) is not in the source.
+ */
+function findPestCall(source: string, reportedName: string): RegExpExecArray | null {
+  const names = [reportedName, reportedName.replace(/ with (?:data set .*|\(.*\))$/, "")];
+  for (const name of new Set(names)) {
+    const forms = [`(?:it|test)\\(\\s*(['"])${escapeRegExp(name)}\\1`];
+    if (name.startsWith("it ")) forms.push(`it\\(\\s*(['"])${escapeRegExp(name.slice(3))}\\1`);
+    for (const form of forms) {
+      const match = new RegExp(form).exec(source);
+      if (match) return match;
+    }
+  }
+  return null;
+}
+
 /** Pest/PHPUnit's own syntax for skipping, asserting, and sleeping/retrying. */
 export const PEST_CHEAT_PATTERNS: CheatPatterns = {
   extractTestBody: extractPestTestBody,
-  skipPattern: /->skip\s*\(|markTestSkipped|markTestIncomplete/,
+  skipPattern: /->skip\s*\(|->todo\s*\(|markTestSkipped|markTestIncomplete/,
   assertionPattern: /\bexpect\s*\(|->assert[A-Za-z]*\s*\(|\bassert[A-Za-z]*\s*\(/g,
   sleepOrRetryPattern: /\busleep\s*\(|\bsleep\s*\(|->retry\s*\(|\bretry\s*\(/g,
 };

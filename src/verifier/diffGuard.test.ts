@@ -15,6 +15,29 @@ it('reports expired once the sweeper has written it to MySQL', function () {
 
 const TEST_NAME = "reports expired once the sweeper has written it to MySQL";
 
+describe("checkDiffGuard: finding the test by the name Pest reports", () => {
+  const skipped = BEFORE.replace("function () {", "function () {\n    $this->markTestSkipped('flaky');");
+
+  it.each([
+    ["it(), reported with its 'it ' prefix", BEFORE, `it ${TEST_NAME}`],
+    ["test(), reported as written", BEFORE.replace("it('", "test('"), TEST_NAME],
+    ["a dataset run", BEFORE, `it ${TEST_NAME} with data set "(1)"`],
+  ])("%s", (_name, before, reported) => {
+    const after = before.replace("function () {", "function () {\n    $this->markTestSkipped('flaky');");
+    expect(checkDiffGuard(before, after, reported)).toMatchObject({ ok: false, rejection: "test_skipped" });
+    expect(checkDiffGuard(before, before.replace("->assertJson(['status' => 'expired'])", ""), reported)).toMatchObject({ ok: false, rejection: "assertions_removed" });
+  });
+
+  it.each(["->skip()", "->todo()", "->skip('flaky on CI')"])("a %s chained after the closure is caught", (chain) => {
+    const after = BEFORE.replace(/\}\);\n$/, `})${chain};\n`);
+    expect(checkDiffGuard(BEFORE, after, `it ${TEST_NAME}`)).toMatchObject({ ok: false, rejection: "test_skipped" });
+  });
+
+  it("a test it cannot find is reported as not checked, never as a pass that looked", () => {
+    expect(checkDiffGuard(BEFORE, skipped, "it does something else")).toEqual({ ok: true, checked: false });
+  });
+});
+
 describe("checkDiffGuard", () => {
   it("accepts a fix that keeps the test, keeps its assertions, and adds no sleeps", () => {
     const after = BEFORE.replace("Expired]);", "Expired, 'expires_at' => now()]);"); // a real-looking fix
@@ -69,9 +92,9 @@ describe("checkDiffGuard", () => {
     expect(result.rejection).toBe("sleep_or_retry_added");
   });
 
-  it("passes through when the test cannot be found in either version (renamed/restructured)", () => {
+  it("passes through, marked not checked, when the test cannot be found in either version (renamed/restructured)", () => {
     const result = checkDiffGuard("<?php // nothing here\n", "<?php // still nothing\n", TEST_NAME);
-    expect(result).toEqual({ ok: true });
+    expect(result).toEqual({ ok: true, checked: false });
   });
 
   it("does not reject a sleep that already existed before the fix (not newly added)", () => {

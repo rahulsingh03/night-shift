@@ -6,6 +6,7 @@ import { createGetTaskTool } from "../tools/fixerQueueTools.js";
 import { createRunTestsTool } from "../tools/testTools.js";
 import { HYPOTHESIS_PREFIX, type QueueStore } from "../queue/QueueStore.js";
 import { failOnRejectedKey } from "../supervisor/modelKey.js";
+import { DEFAULT_MAX_TURNS } from "../config/env.js";
 import { agentModelSettings, CONCISE_RETRY_NOTE, DEFAULT_MAX_OUTPUT_TOKENS, type ModelOutputSettings } from "../supervisor/modelOutput.js";
 import type { SpendLedger } from "../supervisor/spendLedger.js";
 import { withPerTaskTokenBudget } from "../supervisor/tokenBudget.js";
@@ -63,6 +64,8 @@ export interface RealFixerAgentOptions {
   readonly events?: EventLog;
   /** Reply size and reasoning effort; default DEFAULT_MAX_OUTPUT_TOKENS and the provider's effort. */
   readonly output?: ModelOutputSettings;
+  /** Model turns before Omega forces a final answer; default DEFAULT_MAX_TURNS (Omega's own is 8). */
+  readonly maxTurns?: number;
 }
 
 const DEFAULT_MAX_TOKENS_PER_TASK = 200_000;
@@ -122,7 +125,7 @@ export class RealFixerAgent implements FixerAgent {
       this.options.providers
     );
     const modelSettings = agentModelSettings(this.options.model, this.options.output ?? { maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS }, this.options.providers);
-    const result = await failOnRejectedKey(this.options.model, () => runAgent(spec, prompt, { ...budgetedRunOptions, run: { modelSettings } }));
+    const result = await failOnRejectedKey(this.options.model, () => runAgent(spec, prompt, { ...budgetedRunOptions, maxTurns: this.options.maxTurns ?? DEFAULT_MAX_TURNS, run: { modelSettings } }));
     this.options.spendLedger?.recordRunOutput(
       this.options.workerId ?? "fixer",
       result.modelSelection?.effective ?? this.options.model,

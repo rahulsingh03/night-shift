@@ -11,6 +11,8 @@ export interface DiffGuardResult {
   readonly ok: boolean;
   readonly rejection?: DiffGuardRejection;
   readonly detail?: string;
+  /** False when the test was not found in the file before the edit, so nothing could be compared. */
+  readonly checked?: boolean;
 }
 
 function countMatches(text: string, pattern: RegExp): number {
@@ -43,12 +45,11 @@ export function checkDiffGuard(
     return { ok: false, rejection: "test_removed", detail: `"${testName}" no longer appears in the file.` };
   }
   if (!afterBody) {
-    // Nothing to check further (and nothing to compare against if it was never found before
-    // either — e.g. the test was renamed as part of a dataset-style refactor the Fixer made).
-    return { ok: true };
+    // Never found, before or after: nothing to compare. Reported, so a verdict says the guard did not check.
+    return { ok: true, checked: false };
   }
   if (SKIP_PATTERN.test(afterBody) && !(beforeBody && SKIP_PATTERN.test(beforeBody))) {
-    return { ok: false, rejection: "test_skipped", detail: `"${testName}" now calls skip()/markTestSkipped/markTestIncomplete.` };
+    return { ok: false, rejection: "test_skipped", detail: `"${testName}" is now skipped (skip()/todo()/markTestSkipped/markTestIncomplete).` };
   }
 
   if (beforeBody) {
@@ -79,5 +80,5 @@ export function checkDiffGuard(
     };
   }
 
-  return { ok: true };
+  return beforeBody ? { ok: true } : { ok: true, checked: false };
 }

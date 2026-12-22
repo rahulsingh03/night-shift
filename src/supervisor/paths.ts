@@ -10,6 +10,8 @@ export interface RunPaths {
   readonly spendLedgerPath: string;
   /** The Fixer's cached full-suite baseline (known_broken tests) for this run. */
   readonly fixerBaselinePath: string;
+  /** The diff of every Fixer attempt that changed something. */
+  readonly attemptsDir: string;
   readonly hunterWorktreePath: string;
   readonly fixerWorktreePath: string;
   readonly hunterAppPath: string;
@@ -38,6 +40,7 @@ export function runPathsFor(config: Pick<NightShiftConfig, "runsRoot" | "workRoo
     hunterTallyDbPath: join(runDir, "hunter-tallies.sqlite"),
     spendLedgerPath: join(runDir, "spend.jsonl"),
     fixerBaselinePath: join(runDir, "fixer-baseline.json"),
+    attemptsDir: join(runDir, "attempts"),
     hunterWorktreePath,
     fixerWorktreePath,
     hunterAppPath: join(hunterWorktreePath, config.appSubdir),

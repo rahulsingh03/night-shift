@@ -81,6 +81,33 @@ export function isCleanAtCommit(worktreePath: string, commit: string): boolean {
   return runGit(["rev-parse", "HEAD"], worktreePath) === commit && runGit(["status", "--porcelain", "--untracked-files=no"], worktreePath) === "";
 }
 
+export interface ChangedPaths {
+  /** Tracked files that differ from `commit`, repo-relative. */
+  readonly tracked: readonly string[];
+  /** New untracked files (not ignored), repo-relative. */
+  readonly untracked: readonly string[];
+}
+
+/** One of the files Night Shift itself writes into a worktree, never an agent's edit. */
+function isGeneratedPath(path: string, extraPreserved: readonly string[]): boolean {
+  const segments = path.split("/");
+  const basename = segments.at(-1) ?? "";
+  if (basename === "phpunit.nightshift.xml" || basename === ".env.testing" || segments.includes("vendor")) return true;
+  return extraPreserved.some((preserved) => path === preserved || path.startsWith(`${preserved.replace(/\/$/, "")}/`));
+}
+
+/**
+ * What changed in the worktree since `commit`: edited tracked files and new untracked ones, leaving
+ * out the files Night Shift generates (phpunit.nightshift.xml, .env.testing, vendor/, TARGET_CLONE_PATHS).
+ */
+export function listChangedPaths(worktreePath: string, commit: string, extraPreserved: readonly string[] = []): ChangedPaths {
+  const lines = (text: string): string[] => text.split("\n").filter((line) => line.length > 0 && !isGeneratedPath(line, extraPreserved));
+  return {
+    tracked: lines(runGit(["diff", "--name-only", commit], worktreePath)),
+    untracked: lines(runGit(["ls-files", "--others", "--exclude-standard"], worktreePath)),
+  };
+}
+
 /** Checks out a commit directly (detached HEAD), leaving whatever branch was checked out before. */
 export function checkoutDetached(worktreePath: string, commit: string): void {
   runGit(["checkout", "--detach", commit], worktreePath);

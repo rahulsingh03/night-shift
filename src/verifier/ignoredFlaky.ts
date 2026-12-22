@@ -12,9 +12,10 @@ export function ignoredFlakyField(names: readonly string[]): string {
 }
 
 /** The target's own full-suite results: `targetPassed=2/10 targetRuns=[passed,failed]`. */
-export function targetField(verdict: Pick<VerifierResult, "targetPasses" | "targetResults">): string {
+export function targetField(verdict: Pick<VerifierResult, "targetPasses" | "targetResults" | "targetRetries">): string {
   const results = verdict.targetResults ?? [];
-  return `targetPassed=${verdict.targetPasses ?? 0}/${results.length} targetRuns=[${results.join(",")}]`;
+  const retries = verdict.targetRetries ? ` targetRetries=${verdict.targetRetries}` : "";
+  return `targetPassed=${verdict.targetPasses ?? 0}/${results.length} targetRuns=[${results.join(",")}]${retries}`;
 }
 
 /** Reads the names back from an event's detail (also the older `ignoredFlaky=[...]` form); one cut short by the event size limit is dropped. */

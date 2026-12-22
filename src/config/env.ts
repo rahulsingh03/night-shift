@@ -102,6 +102,8 @@ export interface NightShiftConfig {
   readonly maxOutputTokens: number;
   /** Native reasoning effort (NIGHTSHIFT_REASONING_EFFORT); undefined: the provider's default. */
   readonly reasoningEffort: string | undefined;
+  /** Model turns per agent run before Omega forces a final answer (NIGHTSHIFT_MAX_TURNS; Omega's own default is 8). */
+  readonly maxTurns: number;
 }
 
 const DEFAULT_RUN_HOURS = 6;
@@ -161,6 +163,19 @@ function readMaxOutputTokens(env: NodeJS.ProcessEnv): number {
   const parsed = Number(raw);
   if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_OUTPUT_TOKENS_LIMIT) {
     throw new NightShiftConfigError(`${name} must be a whole number from 1 to ${MAX_OUTPUT_TOKENS_LIMIT}; got ${JSON.stringify(raw)}.`);
+  }
+  return parsed;
+}
+
+export const DEFAULT_MAX_TURNS = 20;
+const MAX_TURNS_LIMIT = 100;
+
+function readMaxTurns(env: NodeJS.ProcessEnv): number {
+  const raw = env.NIGHTSHIFT_MAX_TURNS?.trim();
+  if (!raw) return DEFAULT_MAX_TURNS;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_TURNS_LIMIT) {
+    throw new NightShiftConfigError(`NIGHTSHIFT_MAX_TURNS must be a whole number from 1 to ${MAX_TURNS_LIMIT}; got ${JSON.stringify(raw)}.`);
   }
   return parsed;
 }
@@ -256,6 +271,7 @@ export function redactedConfigSummary(config: NightShiftConfig): string {
     `maxUsd=${config.maxUsd}`,
     `maxOutputTokens=${config.maxOutputTokens}`,
     `reasoningEffort=${config.reasoningEffort ?? "provider default"}`,
+    `maxTurns=${config.maxTurns}`,
     `db=${config.dbHost}:${config.dbPort}`,
     `dbUsername=${config.dbUsername ?? "unset"}`,
     `dbPassword=${config.dbPassword === undefined ? "unset" : "[redacted]"}`,
@@ -338,5 +354,6 @@ export function loadConfig(
     maxTokensPerTask: readPositiveNumber(env, "NIGHTSHIFT_MAX_TOKENS_PER_TASK", DEFAULT_MAX_TOKENS_PER_TASK),
     maxOutputTokens: readMaxOutputTokens(env),
     reasoningEffort: readReasoningEffort(env),
+    maxTurns: readMaxTurns(env),
   });
 }

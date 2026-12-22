@@ -8,6 +8,7 @@ import type { FixerContext } from "../fixer/runFixer.js";
 import { FakeHunterAgent, RealHunterAgent } from "../hunter/HunterAgent.js";
 import type { HunterContext } from "../hunter/runHunter.js";
 import { HunterTallyStore, readTestsWithFailures } from "../hunter/HunterTallyStore.js";
+import { spendSummary } from "./spendLedger.js";
 import { SoakMonitor } from "../hunter/soak.js";
 import { QueueStore } from "../queue/QueueStore.js";
 import { selectAdapter } from "../adapters/selectAdapter.js";
@@ -79,10 +80,11 @@ export function buildHunterResources(config: NightShiftConfig, runId: string): H
         spendLedger,
         workerId: "hunter",
         maxTokensPerTask: config.maxTokensPerTask,
+        maxTurns: config.maxTurns,
         output: { maxOutputTokens: config.maxOutputTokens, reasoningEffort: config.reasoningEffort },
       });
 
-  const soak = new SoakMonitor({ queue, tallies, events, eventsPath: paths.eventsPath });
+  const soak = new SoakMonitor({ queue, tallies, events, eventsPath: paths.eventsPath, spend: () => spendSummary(spendLedger, config.maxUsd) });
   const context: HunterContext = {
     soak,
     runner,
@@ -172,6 +174,7 @@ export function buildFixerResources(config: NightShiftConfig, runId: string, bas
         spendLedger,
         workerId,
         maxTokensPerTask: config.maxTokensPerTask,
+        maxTurns: config.maxTurns,
         output: { maxOutputTokens: config.maxOutputTokens, reasoningEffort: config.reasoningEffort },
       });
 
@@ -190,6 +193,7 @@ export function buildFixerResources(config: NightShiftConfig, runId: string, bas
     childEnv,
     baseline: { cachePath: paths.fixerBaselinePath },
     failureHistory: () => readTestsWithFailures(paths.hunterTallyDbPath),
+    attemptsDir: paths.attemptsDir,
     // Laravel targets only, like the startup canary: nothing else here can say whether a database is up.
     ...(runner.name === "pest" && existsSync(join(paths.fixerAppPath, "artisan"))
       ? { infrastructure: new InfrastructureGate(() => probeFixerServices(config, paths.fixerAppPath, runner, childEnv)) }

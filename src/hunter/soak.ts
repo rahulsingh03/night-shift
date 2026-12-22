@@ -23,6 +23,8 @@ export interface SoakMonitorOptions {
   readonly eventsPath: string;
   readonly quietRounds?: number;
   readonly statusIntervalMs?: number;
+  /** The run's spend so far (spendSummary), added to every status line. */
+  readonly spend?: () => string;
   readonly clock?: () => number;
 }
 
@@ -132,7 +134,8 @@ export class SoakMonitor {
     return (
       `phase=${this.soaking ? "soak" : "hunting"} last ${minutes(nowMs - sinceMs)}m: rounds=${newOf("round_finished")} cycles=${newOf("cycle_finished")} ` +
       `newFindings=${newFindings} sinceLastFinding=${sinceLast}${nothingNew}; whole run: fullSuiteRounds=${fullSuite.length} distinctSeeds=${seeds.size} ` +
-      `candidates=${candidates.size} candidatesWithFailures=${withFailures} confirmedFlaky=${flaky.size} fixed=${count("fixed")} needs_human=${count("needs_human")}`
+      `candidates=${candidates.size} candidatesWithFailures=${withFailures} confirmedFlaky=${flaky.size} fixed=${count("fixed")} needs_human=${count("needs_human")}` +
+      (this.options.spend ? `; ${this.options.spend()}` : "")
     );
   }
 }

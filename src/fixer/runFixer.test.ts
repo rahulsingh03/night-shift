@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -265,22 +265,72 @@ describe("attemptOneFix", () => {
   });
 
   describe("the model ends without a final response", () => {
-    /** Throws `error` on its first call, then does nothing; keeps every input it was given. */
+    /** Throws `error` on its first call (after writing `edit` to the test file, if given), then does nothing. */
     class FailingOnceAgent implements FixerAgent {
       readonly inputs: FixInput[] = [];
-      constructor(private readonly error: Error) {}
+      constructor(
+        private readonly error: Error,
+        private readonly edit?: string
+      ) {}
       attemptFix(input: FixInput): Promise<void> {
         this.inputs.push(input);
         if (this.inputs.length > 1) return Promise.resolve();
-        writeFileSync(join(worktreePath, "tests", "FooTest.php"), "<?php // half an edit\n", "utf8");
+        if (this.edit !== undefined) writeFileSync(join(worktreePath, "tests", "FooTest.php"), this.edit, "utf8");
         return Promise.reject(this.error);
       }
     }
+    const attemptsDir = (): string => join(root, "runs", "r1", "attempts");
+    const loggedTypes = (): string[] =>
+      readFileSync(join(root, "runs", "r1", "events.jsonl"), "utf8").split("\n").filter(Boolean).map((line) => (JSON.parse(line) as { type: string }).type);
+
+    it("with edits in the worktree, the edits are verified: a passing fix is committed as fixed, and its diff saved", async () => {
+      const fix = TEST_SOURCE_BEFORE.replace("expect(true)->toBeTrue();", "expect(true)->toBeTrue(); // fixed");
+      const agent = new FailingOnceAgent(new OmegaFinalResponseRequiredError("empty_response", 8, "stop"), fix);
+
+      const result = await attemptOneFix(baseContext(agent, 0, { attemptsDir: attemptsDir() }));
+
+      expect(result).toMatchObject({ outcome: "fixed", testId: "FooTest::it is flaky" });
+      expect(loggedTypes()).toEqual(expect.arrayContaining(["attempt_diff_saved", "empty_final_response", "verified", "fixed"]));
+      expect(loggedTypes()).not.toContain("model_no_final_response");
+      const [saved] = readdirSync(attemptsDir());
+      expect(saved).toMatch(/^\d{8}T\d{6}Z-footest-it-is-flaky-attempt1\.diff$/);
+      expect(readFileSync(join(attemptsDir(), saved!), "utf8")).toContain("+    expect(true)->toBeTrue(); // fixed");
+    });
+
+    it("with edits that fail verification after a 'length' ending: an ordinary failed attempt, and the retry is still told to be concise", async () => {
+      const agent = new FailingOnceAgent(new OmegaFinalResponseRequiredError("empty_response", 8, "length"), "<?php // half an edit\n");
+      const result = await attemptOneFix(baseContext(agent, 1));
+      expect(result).toMatchObject({ outcome: "retrying" });
+      expect(loggedTypes()).toContain("verified");
+      expect(queue.getByTestId("FooTest::it is flaky")!.notes).toMatch(/^test_removed: [\s\S]*\nmodel_no_final_response: truncated=true .*\(its edits were verified\)$/);
+      await attemptOneFix(baseContext(agent, 1));
+      expect(agent.inputs[1]!.concise).toBe(true);
+    });
+
+    it("the saved diff has new files and leaves out the files Night Shift generates", async () => {
+      const agent: FixerAgent = {
+        attemptFix: () => {
+          writeFileSync(join(worktreePath, "Helper.php"), "<?php\nfunction helper() {}\n", "utf8");
+          writeFileSync(join(worktreePath, ".env.testing"), "APP_ENV=testing\n", "utf8");
+          return Promise.resolve();
+        },
+      };
+      await attemptOneFix(baseContext(agent, 1, { attemptsDir: attemptsDir() }));
+      const diff = readFileSync(join(attemptsDir(), readdirSync(attemptsDir())[0]!), "utf8");
+      expect(diff).toContain("diff --git a/Helper.php b/Helper.php\nnew file mode 100644");
+      expect(diff).toContain("+function helper() {}");
+      expect(diff).not.toContain(".env.testing");
+    });
+
+    it("an attempt with no edits saves no diff", async () => {
+      await attemptOneFix(baseContext(new FailingOnceAgent(new OmegaFinalResponseRequiredError("empty_response", 8, "stop")), 1, { attemptsDir: attemptsDir() }));
+      expect(existsSync(attemptsDir())).toBe(false);
+    });
 
     const modelEvents = (): string[] =>
       readFileSync(join(root, "runs", "r1", "events.jsonl"), "utf8").split("\n").filter((line) => line.includes('"model_no_final_response"'));
 
-    it("is a failed attempt: it uses the attempt, releases the lease, cleans the worktree, keeps the hypothesis, and the next attempt is told to be concise", async () => {
+    it("with no edits it is model_no_final_response: it uses the attempt, releases the lease, keeps the hypothesis, and the next attempt is told to be concise", async () => {
       const agent = new FailingOnceAgent(new OmegaFinalResponseRequiredError("empty_response", 8, "length"));
 
       const result = await attemptOneFix(baseContext(agent, 1));
@@ -292,7 +342,7 @@ describe("attemptOneFix", () => {
       expect(git(["rev-parse", "HEAD"], worktreePath)).toBe(baseCommit);
       expect(git(["status", "--short", "--untracked-files=no"], worktreePath)).toBe("");
       expect(modelEvents()).toHaveLength(1);
-      expect(modelEvents()[0]).toContain("attempt=1/3 truncated=true");
+      expect(modelEvents()[0]).toContain("attempt=1/3 edits=0 truncated=true");
       expect(agent.inputs[0]!.concise).toBeUndefined();
 
       await attemptOneFix(baseContext(agent, 1));

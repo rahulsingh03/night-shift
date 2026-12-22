@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CheatPatterns, TestRunner } from "../adapters/types.js";
 import { errorTextIn, firstLines } from "../events/errorText.js";
@@ -6,7 +6,7 @@ import type { EventLog } from "../events/EventLog.js";
 import type { QueueStore } from "../queue/QueueStore.js";
 import type { TaskRecord } from "../queue/types.js";
 import type { InfrastructureFailureKind } from "../testrunner/infrastructureFailure.js";
-import { Verifier } from "../verifier/Verifier.js";
+import { Verifier, type VerifierResult } from "../verifier/Verifier.js";
 import { ignoredFlakyField, targetField } from "../verifier/ignoredFlaky.js";
 import { fullSuiteIgnoreSet } from "../verifier/ignoreSet.js";
 import { infrastructureEvidence, isEnvironmentFailure } from "../testrunner/infrastructureFailure.js";
@@ -17,12 +17,16 @@ import {
   createFixBranch,
   forceCheckoutDetached,
   isCleanAtCommit,
+  listChangedPaths,
   resetWorktree,
+  slugify,
+  type ChangedPaths,
 } from "../workspace/gitOps.js";
 import { ORDER_CHECK_SEEDS } from "../hunter/classify.js";
 import { classToFilePath, DEFAULT_PSR4_MAPPINGS, type Psr4Mapping } from "./classFilePath.js";
 import { ModelKeyRejectedError } from "../supervisor/workerHalt.js";
-import { noFinalResponse } from "../supervisor/modelOutput.js";
+import { noFinalResponse, type NoFinalResponse } from "../supervisor/modelOutput.js";
+import { gitInWorktree } from "../workspace/git.js";
 import type { FixerAgent } from "./FixerAgent.js";
 import type { InfrastructureGate } from "./infrastructureGate.js";
 
@@ -47,6 +51,8 @@ export interface FixerContext {
   /** The adapter's own cheat-detection syntax for the Verifier's diff guard; defaults to Pest's. */
   readonly cheatPatterns?: CheatPatterns;
   readonly verifierOptions?: { readonly isolatedRuns?: number; readonly fullSuiteRuns?: number };
+  /** Where each attempt's diff is saved (runs/<run-id>/attempts); omitted: not saved. */
+  readonly attemptsDir?: string;
   /** Tests with a recorded failure in this run's Hunter tallies (read again at every verification run). */
   readonly failureHistory?: () => readonly string[];
   /** The Fixer role's complete test-runner child env (workspace/roleEnv.ts); contains secrets, never logged. */
@@ -238,6 +244,9 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
     return finishAttempt(ctx, task, "no_source_file", `"${relativePath}" does not exist in the worktree.`);
   }
 
+  const attempt = `attempt=${task.attempts}/${MAX_FIX_ATTEMPTS}`;
+  let noFinal: NoFinalResponse | null = null;
+  let noFinalMessage = "";
   try {
     await ctx.agent.attemptFix({
       testId: task.testId,
@@ -253,18 +262,28 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
       ctx.queue.returnToQueueKeepingAttempt(task.id, ctx.workerId);
       throw error;
     }
-    const noFinal = noFinalResponse(error);
+    noFinal = noFinalResponse(error);
     if (!noFinal) throw error;
-    // The model, not the worker, failed: an ordinary failed attempt. The lease is released and the loop goes on.
-    abandonAndCheck(ctx, task, branch);
-    const attempt = `attempt=${task.attempts}/${MAX_FIX_ATTEMPTS}`;
-    const message = firstLines(error instanceof Error ? error.message : String(error));
-    ctx.events.write({ agent: "fixer", task: task.testId, type: MODEL_NO_FINAL_RESPONSE, detail: `${attempt} ${noFinal.detail} ${message}` });
-    const notes = [...withoutModelFailureLines(task.notes), `${MODEL_NO_FINAL_RESPONSE}: ${noFinal.detail}`].join("\n");
-    return finishAttempt(ctx, task, MODEL_NO_FINAL_RESPONSE, notes, `${attempt} reason=${MODEL_NO_FINAL_RESPONSE} ${noFinal.detail}`);
+    // Events get the model's error text; the task's notes only the short reason.
+    noFinalMessage = firstLines(error instanceof Error ? error.message : String(error));
   }
 
-  const afterSource = readFileSync(absolutePath, "utf8");
+  const changed = listChangedPaths(ctx.worktreePath, ctx.baseCommit, ctx.preservedPaths ?? []);
+  const changedCount = changed.tracked.length + changed.untracked.length;
+  if (changedCount > 0) saveAttemptDiff(ctx, task, changed);
+  if (noFinal) {
+    if (changedCount === 0) {
+      // The model, not the worker, failed, and left nothing to check: an ordinary failed attempt. The loop goes on.
+      abandonAndCheck(ctx, task, branch);
+      ctx.events.write({ agent: "fixer", task: task.testId, type: MODEL_NO_FINAL_RESPONSE, detail: `${attempt} edits=0 ${noFinal.detail} ${noFinalMessage}` });
+      const notes = [...withoutModelFailureLines(task.notes), `${MODEL_NO_FINAL_RESPONSE}: ${firstLine(noFinal.detail)}`].join("\n");
+      return finishAttempt(ctx, task, MODEL_NO_FINAL_RESPONSE, notes, `${attempt} reason=${MODEL_NO_FINAL_RESPONSE} ${firstLine(noFinal.detail)}`);
+    }
+    // The edits are what count, not the model's last words: they are verified like any other attempt's.
+    ctx.events.write({ agent: "fixer", task: task.testId, type: "empty_final_response", detail: `${attempt} edits=${changedCount} verifying them; ${noFinal.detail} ${noFinalMessage}` });
+  }
+
+  const afterSource = existsSync(absolutePath) ? readFileSync(absolutePath, "utf8") : "";
   checkIntegrity(ctx, task.testId, "before verification");
   const verifier = new Verifier({
     runner: ctx.runner,
@@ -290,7 +309,7 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
     agent: "fixer",
     task: task.testId,
     type: "verified",
-    detail: `ok=${verdict.ok} ${counts} ${ignoredFlakyField(verdict.ignoredFlaky ?? [])}${baselineReport}${failureReport}`,
+    detail: `ok=${verdict.ok} ${counts} ${ignoredFlakyField(verdict.ignoredFlaky ?? [])}${baselineReport}${guardReport(verdict)}${failureReport}`,
   });
 
   if (verdict.ok) {
@@ -304,7 +323,9 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
   if (verdict.reason === "infrastructure_failure") {
     return finishInfrastructureFailure(ctx, task, verdict.detail ?? "infrastructure failure", verdict.infrastructureKind, eventDetail);
   }
-  const detail = verdict.reason ? `${verdict.reason}: ${verdict.detail ?? "no further detail"}` : verdict.detail;
+  const reasonDetail = verdict.reason ? `${verdict.reason}: ${verdict.detail ?? "no further detail"}` : verdict.detail;
+  // The model also ran out of output tokens: the next attempt still gets the concise note.
+  const detail = noFinal?.truncated ? `${reasonDetail ?? ""}\n${MODEL_NO_FINAL_RESPONSE}: ${firstLine(noFinal.detail)} (its edits were verified)` : reasonDetail;
   return finishAttempt(ctx, task, verdict.reason === "test_not_found" ? "test_not_found" : "verification_failed", detail, eventDetail);
 }
 
@@ -313,6 +334,44 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
 type FailureKind = "no_source_file" | "verification_failed" | "test_not_found" | typeof MODEL_NO_FINAL_RESPONSE;
 
 const MODEL_NO_FINAL_RESPONSE = "model_no_final_response";
+
+function firstLine(text: string): string {
+  return text.split("\n")[0] ?? "";
+}
+
+/** Says so in the verified event when the diff guard could not find the target in its file. */
+function guardReport(verdict: VerifierResult): string {
+  return verdict.guardChecked === false ? " guard=not_checked(test not found in its file)" : "";
+}
+
+/** A unified diff for a new file, so the saved attempt shows its content too. */
+function newFileDiff(path: string, content: string): string {
+  const lines = content.split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  return [`diff --git a/${path} b/${path}`, "new file mode 100644", "--- /dev/null", `+++ b/${path}`, `@@ -0,0 +1,${lines.length} @@`, ...lines.map((line) => `+${line}`)].join("\n");
+}
+
+/**
+ * Saves what the agent changed, against the pinned commit, as runs/<run-id>/attempts/<time>-<test>-attempt<n>.diff,
+ * before the edits are verified (and, if rejected, discarded). Never fails the attempt: an error is logged.
+ */
+function saveAttemptDiff(ctx: FixerContext, task: TaskRecord, changed: ChangedPaths): void {
+  if (!ctx.attemptsDir) return;
+  try {
+    const parts: string[] = [];
+    if (changed.tracked.length > 0) parts.push(gitInWorktree(["diff", ctx.baseCommit, "--", ...changed.tracked], ctx.worktreePath));
+    for (const path of changed.untracked) parts.push(newFileDiff(path, readFileSync(join(ctx.worktreePath, path), "utf8")));
+    const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+    const name = `${stamp}-${slugify(task.testId)}-attempt${task.attempts}.diff`;
+    mkdirSync(ctx.attemptsDir, { recursive: true });
+    writeFileSync(join(ctx.attemptsDir, name), `${parts.join("\n")}\n`, "utf8");
+    const files = changed.tracked.length + changed.untracked.length;
+    ctx.events.write({ agent: "fixer", task: task.testId, type: "attempt_diff_saved", detail: `attempt=${task.attempts} files=${files} path=attempts/${name}` });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    ctx.events.write({ agent: "fixer", task: task.testId, type: "attempt_diff_failed", detail: firstLines(message) });
+  }
+}
 
 /** The task's notes without an earlier attempt's model_no_final_response line (the Hunter's hypothesis stays). */
 function withoutModelFailureLines(notes: string | null): string[] {
