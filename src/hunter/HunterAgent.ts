@@ -4,6 +4,7 @@ import type { EventLog } from "../events/EventLog.js";
 import { createReadFileTool } from "../tools/fsTools.js";
 import { logToolDenials } from "../tools/toolDenials.js";
 import { failOnRejectedKey } from "../supervisor/modelKey.js";
+import { agentModelSettings, DEFAULT_MAX_OUTPUT_TOKENS, type ModelOutputSettings } from "../supervisor/modelOutput.js";
 import { createRecordHypothesisTool } from "../tools/queueTools.js";
 import { createRunTestsTool } from "../tools/testTools.js";
 import type { QueueStore } from "../queue/QueueStore.js";
@@ -84,6 +85,8 @@ export interface RealHunterAgentOptions {
   readonly deniedRoots?: readonly string[];
   /** Where refused paths are logged (tool_denied). */
   readonly events?: EventLog;
+  /** Reply size and reasoning effort; default DEFAULT_MAX_OUTPUT_TOKENS and the provider's effort. */
+  readonly output?: ModelOutputSettings;
 }
 
 const DEFAULT_MAX_TOKENS_PER_TASK = 200_000;
@@ -139,7 +142,8 @@ export class RealHunterAgent implements HunterAgent {
       this.options.maxTokensPerTask ?? DEFAULT_MAX_TOKENS_PER_TASK,
       this.options.providers
     );
-    const result = await failOnRejectedKey(this.options.model, () => runAgent(spec, prompt, budgetedRunOptions));
+    const modelSettings = agentModelSettings(this.options.model, this.options.output ?? { maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS }, this.options.providers);
+    const result = await failOnRejectedKey(this.options.model, () => runAgent(spec, prompt, { ...budgetedRunOptions, run: { modelSettings } }));
     this.options.spendLedger?.recordRunOutput(
       this.options.workerId ?? "hunter",
       result.modelSelection?.effective ?? this.options.model,

@@ -8,6 +8,7 @@ import { isAbsolute, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isAtOrInside, realPathOf } from "./realPath.js";
 import { looksLikeSecret } from "./secrets.js";
+import { DEFAULT_MAX_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS_LIMIT, REASONING_EFFORTS } from "../supervisor/modelOutput.js";
 
 /**
  * Night Shift's own package root (the directory holding package.json). This file lives at
@@ -97,6 +98,10 @@ export interface NightShiftConfig {
    * time half is each tool/test-runner call's own timeoutMs.
    */
   readonly maxTokensPerTask: number;
+  /** Generated tokens per model reply, thinking included (NIGHTSHIFT_MAX_OUTPUT_TOKENS). */
+  readonly maxOutputTokens: number;
+  /** Native reasoning effort (NIGHTSHIFT_REASONING_EFFORT); undefined: the provider's default. */
+  readonly reasoningEffort: string | undefined;
 }
 
 const DEFAULT_RUN_HOURS = 6;
@@ -147,6 +152,26 @@ function readPositiveNumber(env: NodeJS.ProcessEnv, name: string, fallback: numb
     throw new NightShiftConfigError(`${name} must be a positive number; got ${JSON.stringify(raw)}.`);
   }
   return parsed;
+}
+
+function readMaxOutputTokens(env: NodeJS.ProcessEnv): number {
+  const name = "NIGHTSHIFT_MAX_OUTPUT_TOKENS";
+  const raw = env[name]?.trim();
+  if (!raw) return DEFAULT_MAX_OUTPUT_TOKENS;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_OUTPUT_TOKENS_LIMIT) {
+    throw new NightShiftConfigError(`${name} must be a whole number from 1 to ${MAX_OUTPUT_TOKENS_LIMIT}; got ${JSON.stringify(raw)}.`);
+  }
+  return parsed;
+}
+
+function readReasoningEffort(env: NodeJS.ProcessEnv): string | undefined {
+  const raw = env.NIGHTSHIFT_REASONING_EFFORT?.trim().toLowerCase();
+  if (!raw) return undefined;
+  if (!(REASONING_EFFORTS as readonly string[]).includes(raw)) {
+    throw new NightShiftConfigError(`NIGHTSHIFT_REASONING_EFFORT must be one of ${REASONING_EFFORTS.join(", ")}, or unset; got ${JSON.stringify(raw)}.`);
+  }
+  return raw;
 }
 
 export function readFlag(env: NodeJS.ProcessEnv, name: string): boolean {
@@ -229,6 +254,8 @@ export function redactedConfigSummary(config: NightShiftConfig): string {
     `fakeModel=${config.fakeModel}`,
     `runHours=${config.runHours}`,
     `maxUsd=${config.maxUsd}`,
+    `maxOutputTokens=${config.maxOutputTokens}`,
+    `reasoningEffort=${config.reasoningEffort ?? "provider default"}`,
     `db=${config.dbHost}:${config.dbPort}`,
     `dbUsername=${config.dbUsername ?? "unset"}`,
     `dbPassword=${config.dbPassword === undefined ? "unset" : "[redacted]"}`,
@@ -309,5 +336,7 @@ export function loadConfig(
     nightShiftRoot,
     fakeModel,
     maxTokensPerTask: readPositiveNumber(env, "NIGHTSHIFT_MAX_TOKENS_PER_TASK", DEFAULT_MAX_TOKENS_PER_TASK),
+    maxOutputTokens: readMaxOutputTokens(env),
+    reasoningEffort: readReasoningEffort(env),
   });
 }

@@ -9,7 +9,8 @@ import { QueueStore } from "../queue/QueueStore.js";
 import { PestRunner } from "../testrunner/PestRunner.js";
 import { resolvePinnedCommit } from "../workspace/isolation.js";
 import type { TestRunResult } from "../testrunner/types.js";
-import { FakeFixerAgent, type FixerAgent } from "./FixerAgent.js";
+import { OmegaFinalResponseRequiredError } from "@future-agi/omega-core";
+import { FakeFixerAgent, type FixerAgent, type FixInput } from "./FixerAgent.js";
 import { ModelKeyRejectedError } from "../supervisor/workerHalt.js";
 import { InfrastructureGate } from "./infrastructureGate.js";
 import { attemptOneFix, MAX_FIX_ATTEMPTS, type FixerContext } from "./runFixer.js";
@@ -260,6 +261,62 @@ describe("attemptOneFix", () => {
     expect(queue.getByTestId("FooTest::it is flaky")).toMatchObject({ state: "confirmed_flaky", attempts: 0, claimedBy: null });
     expect(git(["rev-parse", "HEAD"], worktreePath)).toBe(baseCommit);
     expect(git(["status", "--short", "--untracked-files=no"], worktreePath)).toBe("");
+  });
+
+  describe("the model ends without a final response", () => {
+    /** Throws `error` on its first call, then does nothing; keeps every input it was given. */
+    class FailingOnceAgent implements FixerAgent {
+      readonly inputs: FixInput[] = [];
+      constructor(private readonly error: Error) {}
+      attemptFix(input: FixInput): Promise<void> {
+        this.inputs.push(input);
+        if (this.inputs.length > 1) return Promise.resolve();
+        writeFileSync(join(worktreePath, "tests", "FooTest.php"), "<?php // half an edit\n", "utf8");
+        return Promise.reject(this.error);
+      }
+    }
+
+    const modelEvents = (): string[] =>
+      readFileSync(join(root, "runs", "r1", "events.jsonl"), "utf8").split("\n").filter((line) => line.includes('"model_no_final_response"'));
+
+    it("is a failed attempt: it uses the attempt, releases the lease, cleans the worktree, keeps the hypothesis, and the next attempt is told to be concise", async () => {
+      const agent = new FailingOnceAgent(new OmegaFinalResponseRequiredError("empty_response", 8, "length"));
+
+      const result = await attemptOneFix(baseContext(agent, 1));
+
+      expect(result).toMatchObject({ outcome: "retrying", testId: "FooTest::it is flaky" });
+      const task = queue.getByTestId("FooTest::it is flaky")!;
+      expect(task).toMatchObject({ state: "confirmed_flaky", attempts: 1, claimedBy: null, leaseExpiresAt: null });
+      expect(task.notes).toBe("two writers race\nmodel_no_final_response: truncated=true reason=empty_response finish=length turn=8");
+      expect(git(["rev-parse", "HEAD"], worktreePath)).toBe(baseCommit);
+      expect(git(["status", "--short", "--untracked-files=no"], worktreePath)).toBe("");
+      expect(modelEvents()).toHaveLength(1);
+      expect(modelEvents()[0]).toContain("attempt=1/3 truncated=true");
+      expect(agent.inputs[0]!.concise).toBeUndefined();
+
+      await attemptOneFix(baseContext(agent, 1));
+      expect(agent.inputs[1]).toMatchObject({ concise: true, notes: task.notes });
+    });
+
+    it("an empty answer that did not hit the output limit gets no concise note; a later failure of another kind drops the marker", async () => {
+      const agent = new FailingOnceAgent(new OmegaFinalResponseRequiredError("empty_response", 2, "stop"));
+      await attemptOneFix(baseContext(agent, 1));
+      await attemptOneFix(baseContext(agent, 1)); // verification fails: notes are replaced by its reason
+      expect(agent.inputs[1]!.concise).toBeUndefined();
+      expect(queue.getByTestId("FooTest::it is flaky")!.notes).not.toContain("model_no_final_response");
+    });
+
+    it("on the last attempt the task goes to needs_human, like any other failed attempt", async () => {
+      for (let i = 1; i < MAX_FIX_ATTEMPTS; i += 1) await attemptOneFix(baseContext(new FakeFixerAgent(), 1));
+      const result = await attemptOneFix(baseContext(new FailingOnceAgent(new OmegaFinalResponseRequiredError("output_truncated", 4)), 1));
+      expect(result.outcome).toBe("needs_human");
+      expect(queue.getByTestId("FooTest::it is flaky")).toMatchObject({ state: "needs_human", attempts: MAX_FIX_ATTEMPTS, claimedBy: null });
+    });
+
+    it("any other agent error still propagates", async () => {
+      const other = new Error("provider exploded");
+      await expect(attemptOneFix(baseContext(new FailingOnceAgent(other), 1))).rejects.toBe(other);
+    });
   });
 
   it("checks an order-dependent test's fix on the seeds that exposed it", async () => {

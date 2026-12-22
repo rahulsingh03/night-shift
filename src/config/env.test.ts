@@ -56,6 +56,20 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ ...BASE_ENV, TARGET_ADAPTER: "dotnet" })).toThrow(/TARGET_ADAPTER/);
   });
 
+  it("output tokens default to 16384 and reasoning effort to the provider's own; both can be set", () => {
+    expect(loadConfig({ ...BASE_ENV })).toMatchObject({ maxOutputTokens: 16_384, reasoningEffort: undefined });
+    const config = loadConfig({ ...BASE_ENV, NIGHTSHIFT_MAX_OUTPUT_TOKENS: "32768", NIGHTSHIFT_REASONING_EFFORT: " Low " });
+    expect(config).toMatchObject({ maxOutputTokens: 32_768, reasoningEffort: "low" });
+  });
+
+  it.each(["0", "32769", "1.5", "lots"])("rejects NIGHTSHIFT_MAX_OUTPUT_TOKENS=%s", (value) => {
+    expect(() => loadConfig({ ...BASE_ENV, NIGHTSHIFT_MAX_OUTPUT_TOKENS: value })).toThrow(/NIGHTSHIFT_MAX_OUTPUT_TOKENS must be a whole number from 1 to 32768/);
+  });
+
+  it("rejects an unknown NIGHTSHIFT_REASONING_EFFORT", () => {
+    expect(() => loadConfig({ ...BASE_ENV, NIGHTSHIFT_REASONING_EFFORT: "tiny" })).toThrow(/must be one of none, minimal, low, medium, high, xhigh/);
+  });
+
   it("accepts a custom per-task token cap", () => {
     const config = loadConfig({ ...BASE_ENV, NIGHTSHIFT_MAX_TOKENS_PER_TASK: "50000" });
     expect(config.maxTokensPerTask).toBe(50_000);

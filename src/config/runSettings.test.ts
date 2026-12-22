@@ -73,8 +73,8 @@ describe("settings in run.json and in the workers' environment", () => {
   });
 
   it("a worker's own loadConfig arrives at exactly the supervisor's values, whatever else is in its environment", () => {
-    const config = loadConfig(env(), dir);
-    const stale = { ...env(), MAX_USD: "1", RUN_HOURS: "99", OMEGA_MODEL: "openai:other", NIGHTSHIFT_FAKE_MODEL: "1", NIGHTSHIFT_WORK_ROOT: "elsewhere" };
+    const config = loadConfig(env({ NIGHTSHIFT_MAX_OUTPUT_TOKENS: "32768", NIGHTSHIFT_REASONING_EFFORT: "low" }), dir);
+    const stale = { ...env(), NIGHTSHIFT_MAX_OUTPUT_TOKENS: "100", NIGHTSHIFT_REASONING_EFFORT: "high", MAX_USD: "1", RUN_HOURS: "99", OMEGA_MODEL: "openai:other", NIGHTSHIFT_FAKE_MODEL: "1", NIGHTSHIFT_WORK_ROOT: "elsewhere" };
     expect(loadConfig(workerEnv(config, stale, "run-1"), dir)).toEqual(config);
   });
 

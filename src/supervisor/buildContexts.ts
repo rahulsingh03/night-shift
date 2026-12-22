@@ -79,6 +79,7 @@ export function buildHunterResources(config: NightShiftConfig, runId: string): H
         spendLedger,
         workerId: "hunter",
         maxTokensPerTask: config.maxTokensPerTask,
+        output: { maxOutputTokens: config.maxOutputTokens, reasoningEffort: config.reasoningEffort },
       });
 
   const soak = new SoakMonitor({ queue, tallies, events, eventsPath: paths.eventsPath });
@@ -171,6 +172,7 @@ export function buildFixerResources(config: NightShiftConfig, runId: string, bas
         spendLedger,
         workerId,
         maxTokensPerTask: config.maxTokensPerTask,
+        output: { maxOutputTokens: config.maxOutputTokens, reasoningEffort: config.reasoningEffort },
       });
 
   const context: FixerContext = {

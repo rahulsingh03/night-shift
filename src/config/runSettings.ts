@@ -84,6 +84,8 @@ export function workerEnv(config: NightShiftConfig, base: NodeJS.ProcessEnv, run
     MAX_USD: String(config.maxUsd),
     RUN_HOURS: String(config.runHours),
     NIGHTSHIFT_MAX_TOKENS_PER_TASK: String(config.maxTokensPerTask),
+    NIGHTSHIFT_MAX_OUTPUT_TOKENS: String(config.maxOutputTokens),
+    NIGHTSHIFT_REASONING_EFFORT: config.reasoningEffort ?? "",
     TARGET_REPO_PATH: config.targetRepoPath,
     NIGHTSHIFT_WORK_ROOT: config.workRoot,
     NIGHTSHIFT_RUNS_ROOT: config.runsRoot,
@@ -94,6 +96,6 @@ export function workerEnv(config: NightShiftConfig, base: NodeJS.ProcessEnv, run
 export function workerSettingsSummary(role: string, config: NightShiftConfig, deadlineAt: string): string {
   return (
     `role=${role} model=${config.omegaModel ?? "none"} fakeModel=${config.fakeModel} maxUsd=${config.maxUsd} runHours=${config.runHours} ` +
-    `deadlineAt=${deadlineAt} maxTokensPerTask=${config.maxTokensPerTask} workRoot=${config.workRoot}`
+    `deadlineAt=${deadlineAt} maxTokensPerTask=${config.maxTokensPerTask} maxOutputTokens=${config.maxOutputTokens} reasoningEffort=${config.reasoningEffort ?? "provider default"} workRoot=${config.workRoot}`
   );
 }

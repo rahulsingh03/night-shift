@@ -16,7 +16,8 @@ import { classify, MIN_ROUNDS, ORDER_CHECK_SEEDS } from "./classify.js";
 import { HunterTallyStore } from "./HunterTallyStore.js";
 import { measuredFlakeRate, measuredNotesLine } from "./flakeMeasurement.js";
 import type { SoakMonitor } from "./soak.js";
-import type { HunterAgent } from "./HunterAgent.js";
+import { classifyByKeyword, type HunterAgent } from "./HunterAgent.js";
+import { noFinalResponse } from "../supervisor/modelOutput.js";
 
 /**
  * Thrown when a run_tests call produced nothing usable about any test's flakiness — a spawn error,
@@ -204,11 +205,16 @@ export async function hypothesizeForConfirmed(
       const tally = tallies.get(testIdValue);
       const task = queue.getByTestId(testIdValue);
       if (!tally || !task) continue;
-      const hypothesis = await agent.hypothesize({
-        testId: testIdValue,
-        flakeRate: task.flakeRate ?? 0,
-        failureMessages: tally.messages,
-      });
+      const hypothesis = await agent
+        .hypothesize({ testId: testIdValue, flakeRate: task.flakeRate ?? 0, failureMessages: tally.messages })
+        .catch((error: unknown) => {
+          // The model gave no answer: not an error that could halt the worker. The keyword fallback stands in.
+          const noFinal = noFinalResponse(error);
+          if (!noFinal) throw error;
+          events.write({ agent: "hunter", task: testIdValue, type: "model_no_final_response", detail: noFinal.detail });
+          const notes = `[fallback: the model gave no final response, ${noFinal.detail}] evidence: ${tally.messages[0] ?? "none captured"}`;
+          return { category: classifyByKeyword(tally.messages), notes };
+        });
       // Always through recordHypothesis: it strips any model-written rate and keeps the measured line.
       const result = queue.recordHypothesis(testIdValue, hypothesis);
       tallies.delete(testIdValue);

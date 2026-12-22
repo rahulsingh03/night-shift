@@ -6,6 +6,7 @@ import { createGetTaskTool } from "../tools/fixerQueueTools.js";
 import { createRunTestsTool } from "../tools/testTools.js";
 import { HYPOTHESIS_PREFIX, type QueueStore } from "../queue/QueueStore.js";
 import { failOnRejectedKey } from "../supervisor/modelKey.js";
+import { agentModelSettings, CONCISE_RETRY_NOTE, DEFAULT_MAX_OUTPUT_TOKENS, type ModelOutputSettings } from "../supervisor/modelOutput.js";
 import type { SpendLedger } from "../supervisor/spendLedger.js";
 import { withPerTaskTokenBudget } from "../supervisor/tokenBudget.js";
 
@@ -14,6 +15,8 @@ export interface FixInput {
   readonly category: string;
   readonly notes: string;
   readonly flakeRate: number;
+  /** The previous attempt ran out of output tokens: ask for a short answer this time. */
+  readonly concise?: boolean;
 }
 
 const NO_HYPOTHESIS_NOTE = "\n(no hypothesis yet: diagnose from the test and code yourself)";
@@ -58,6 +61,8 @@ export interface RealFixerAgentOptions {
   readonly deniedRoots?: readonly string[];
   /** Where refused paths are logged (tool_denied). */
   readonly events?: EventLog;
+  /** Reply size and reasoning effort; default DEFAULT_MAX_OUTPUT_TOKENS and the provider's effort. */
+  readonly output?: ModelOutputSettings;
 }
 
 const DEFAULT_MAX_TOKENS_PER_TASK = 200_000;
@@ -102,6 +107,7 @@ export class RealFixerAgent implements FixerAgent {
       // The Hunter's hypothesis is optional context: the Fixer may claim a task before it is recorded.
       `hunter's notes: ${hasHypothesis(input.notes) ? input.notes : input.notes + NO_HYPOTHESIS_NOTE}`,
       `observed flake rate: ${input.flakeRate}`,
+      ...(input.concise ? ["", CONCISE_RETRY_NOTE] : []),
     ].join("\n");
 
     const spec = agent({
@@ -115,7 +121,8 @@ export class RealFixerAgent implements FixerAgent {
       this.options.maxTokensPerTask ?? DEFAULT_MAX_TOKENS_PER_TASK,
       this.options.providers
     );
-    const result = await failOnRejectedKey(this.options.model, () => runAgent(spec, prompt, budgetedRunOptions));
+    const modelSettings = agentModelSettings(this.options.model, this.options.output ?? { maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS }, this.options.providers);
+    const result = await failOnRejectedKey(this.options.model, () => runAgent(spec, prompt, { ...budgetedRunOptions, run: { modelSettings } }));
     this.options.spendLedger?.recordRunOutput(
       this.options.workerId ?? "fixer",
       result.modelSelection?.effective ?? this.options.model,

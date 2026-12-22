@@ -45,6 +45,8 @@ describe("buildHunterResources / buildFixerResources", () => {
       targetJunitPath: undefined,
       runHours: 6,
       maxUsd: 5,
+      maxOutputTokens: 16_384,
+      reasoningEffort: undefined,
       dbPrefix: "nightshift_test_",
       cachePrefix: "nightshift_cache_",
       redisPrefix: "nightshift:",

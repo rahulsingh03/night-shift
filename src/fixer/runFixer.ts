@@ -21,6 +21,7 @@ import {
 import { ORDER_CHECK_SEEDS } from "../hunter/classify.js";
 import { classToFilePath, DEFAULT_PSR4_MAPPINGS, type Psr4Mapping } from "./classFilePath.js";
 import { ModelKeyRejectedError } from "../supervisor/workerHalt.js";
+import { noFinalResponse } from "../supervisor/modelOutput.js";
 import type { FixerAgent } from "./FixerAgent.js";
 import type { InfrastructureGate } from "./infrastructureGate.js";
 
@@ -240,14 +241,24 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
       category: task.category ?? "unknown",
       notes: task.notes ?? "",
       flakeRate: task.flakeRate ?? 0,
+      ...(previousAttemptTruncated(task.notes) ? { concise: true } : {}),
     });
   } catch (error) {
     if (error instanceof ModelKeyRejectedError) {
       // Not the task's fault: it goes back with its attempt, ready for a --resume with a working key.
       abandonAndCheck(ctx, task, branch);
       ctx.queue.returnToQueueKeepingAttempt(task.id, ctx.workerId);
+      throw error;
     }
-    throw error;
+    const noFinal = noFinalResponse(error);
+    if (!noFinal) throw error;
+    // The model, not the worker, failed: an ordinary failed attempt. The lease is released and the loop goes on.
+    abandonAndCheck(ctx, task, branch);
+    const attempt = `attempt=${task.attempts}/${MAX_FIX_ATTEMPTS}`;
+    const message = firstLines(error instanceof Error ? error.message : String(error));
+    ctx.events.write({ agent: "fixer", task: task.testId, type: MODEL_NO_FINAL_RESPONSE, detail: `${attempt} ${noFinal.detail} ${message}` });
+    const notes = [...withoutModelFailureLines(task.notes), `${MODEL_NO_FINAL_RESPONSE}: ${noFinal.detail}`].join("\n");
+    return finishAttempt(ctx, task, MODEL_NO_FINAL_RESPONSE, notes, `${attempt} reason=${MODEL_NO_FINAL_RESPONSE} ${noFinal.detail}`);
   }
 
   const afterSource = readFileSync(absolutePath, "utf8");
@@ -296,7 +307,19 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
 
 /** Failure outcomes that still have attempts remaining go back to confirmed_flaky; exhausted ones, and a test that
  *  cannot be found at all (another attempt would not find it either), go to needs_human. */
-type FailureKind = "no_source_file" | "verification_failed" | "test_not_found";
+type FailureKind = "no_source_file" | "verification_failed" | "test_not_found" | typeof MODEL_NO_FINAL_RESPONSE;
+
+const MODEL_NO_FINAL_RESPONSE = "model_no_final_response";
+
+/** The task's notes without an earlier attempt's model_no_final_response line (the Hunter's hypothesis stays). */
+function withoutModelFailureLines(notes: string | null): string[] {
+  return (notes ?? "").split("\n").filter((line) => line.length > 0 && !line.startsWith(`${MODEL_NO_FINAL_RESPONSE}:`));
+}
+
+/** True when the last attempt ended at the model's output limit (see the notes line attemptOneFix writes). */
+function previousAttemptTruncated(notes: string | null): boolean {
+  return (notes ?? "").split("\n").some((line) => line.startsWith(`${MODEL_NO_FINAL_RESPONSE}: truncated=true`));
+}
 
 function finishAttempt(
   ctx: FixerContext,
