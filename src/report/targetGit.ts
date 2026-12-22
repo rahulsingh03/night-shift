@@ -77,6 +77,8 @@ export function openTargetGit(targetRepoPath: string, cwd: string): TargetGit | 
       return null;
     }
   };
+  // If git cannot run here at all, say "unavailable" rather than report every fix branch as missing.
+  if (attempt(["rev-parse", "--git-dir"]) === null) return null;
   return {
     tipOf: (branch) => attempt(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`])?.trim() || null,
     changedFiles: (commit) => {

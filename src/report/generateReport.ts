@@ -1,6 +1,8 @@
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { pathToFileURL } from "node:url";
+import { REPORT_DIR, REPORT_INDEX, RUN_ID_PATTERN, writeLatestReport } from "./latestReport.js";
 import { makeRedactor, redactDeep } from "./redact.js";
 import { buildReportData, type ConfidenceMode, type NeedsOrder, type ReportData } from "./reportData.js";
 import { renderHtml } from "./renderHtml.js";
@@ -14,8 +16,10 @@ export class ReportError extends Error {
 export interface GenerateOptions {
   readonly runsRoot: string;
   readonly runId: string;
-  /** Where to write the three files; default the run's own folder (refused while the run is still running). */
+  /** Where to write report/index.html, morning-report.md and .json; default the run's own folder (refused while the run is still running). */
   readonly outDir?: string;
+  /** Write into the run's folder even if run.json still says running: only the supervisor ending that run sets this. */
+  readonly allowRunning?: boolean;
   /** Whose secret-looking values are redacted from every output. */
   readonly env: NodeJS.ProcessEnv;
   readonly nightShiftRoot: string;
@@ -30,27 +34,31 @@ export interface GenerateOptions {
 
 export interface GenerateResult {
   readonly outDir: string;
+  /** <outDir>/report/index.html */
   readonly htmlPath: string;
+  /** htmlPath as an absolute, percent-encoded file:// URL, clickable in a terminal. */
+  readonly reportUrl: string;
   readonly markdownPath: string;
   readonly jsonPath: string;
+  /** runs/latest-report.html when it was rewritten, else null. */
+  readonly latestPath: string | null;
   /** Redacted: safe to print, embed or send. */
   readonly data: ReportData;
 }
-
-const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 function toPosix(path: string): string {
   return path.split(sep).join("/");
 }
 
 /**
- * Writes morning-report.html, .md and .json for one run. The run folder is copied to a temp folder
+ * Writes report/index.html, morning-report.md and .json for one run, then points runs/latest-report.html
+ * at the newest run's report. The run folder is copied to a temp folder
  * first and only the copy is read (its SQLite files may still be open in a live run); the copy is
  * always removed. Every string passes through the redactor before anything is written.
  */
 export function generateReport(options: GenerateOptions): GenerateResult {
   const { runId } = options;
-  if (!RUN_ID.test(runId) || runId.includes("..")) throw new ReportError(`"${runId}" is not a run id (expected e.g. run-20261222-161000).`);
+  if (!RUN_ID_PATTERN.test(runId) || runId.includes("..")) throw new ReportError(`"${runId}" is not a run id (expected e.g. run-20261222-161000).`);
   if (!isAbsolute(options.runsRoot)) throw new ReportError("The runs folder must be an absolute path.");
   const source = join(options.runsRoot, runId);
   if (!existsSync(source)) throw new ReportError(`No run folder for ${runId} in the runs folder.`);
@@ -66,7 +74,7 @@ export function generateReport(options: GenerateOptions): GenerateResult {
     } catch {
       // Missing or unreadable: the report says what is not recorded.
     }
-    if (!options.outDir && run.status === "running") {
+    if (!options.outDir && !options.allowRunning && run.status === "running") {
       throw new ReportError(`${runId} is still running (run.json status=running); its folder is left alone. Pass --out <dir> to write the report somewhere else.`);
     }
 
@@ -89,18 +97,25 @@ export function generateReport(options: GenerateOptions): GenerateResult {
     const safe = redactDeep(data, redact);
 
     const outDir = resolve(options.outDir ?? source);
-    mkdirSync(outDir, { recursive: true });
+    const reportDir = join(outDir, REPORT_DIR);
+    mkdirSync(reportDir, { recursive: true });
     // A relative link is kept only when it gives nothing away; from far outside the repo it would spell out
     // the folders in between (e.g. the home directory), so the README is then named without a link.
-    const relativeReadme = toPosix(relative(outDir, join(options.nightShiftRoot, "README.md"))) || "README.md";
+    const relativeReadme = toPosix(relative(reportDir, join(options.nightShiftRoot, "README.md"))) || "README.md";
     const readmeHref = redact(relativeReadme) === relativeReadme ? relativeReadme : null;
-    const htmlPath = join(outDir, "morning-report.html");
+    const htmlPath = join(reportDir, REPORT_INDEX);
     const markdownPath = join(outDir, "morning-report.md");
     const jsonPath = join(outDir, "morning-report.json");
     writeFileSync(htmlPath, renderHtml(safe, { readmeHref }), "utf8");
     writeFileSync(markdownPath, renderMarkdown(safe), "utf8");
     writeFileSync(jsonPath, `${JSON.stringify(safe.morning, null, 2)}\n`, "utf8");
-    return { outDir, htmlPath, markdownPath, jsonPath, data: safe };
+    let latestPath: string | null = null;
+    try {
+      latestPath = writeLatestReport(options.runsRoot)?.path ?? null;
+    } catch {
+      // A convenience page only: the report itself is written.
+    }
+    return { outDir, htmlPath, reportUrl: pathToFileURL(htmlPath).href, markdownPath, jsonPath, latestPath, data: safe };
   } finally {
     rmSync(snapshotRoot, { recursive: true, force: true });
   }

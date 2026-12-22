@@ -5,15 +5,19 @@ import { fileURLToPath } from "node:url";
 import { NIGHTSHIFT_PACKAGE_ROOT, resolveRunsRoot } from "../config/env.js";
 import { loadRepoDotenv } from "../config/loadDotenv.js";
 import { generateReport, ReportError } from "../report/generateReport.js";
+import { newestRunId } from "../report/latestReport.js";
 import { buildNotifySummary, postNotifications, type FetchLike } from "../report/notify.js";
+import { openInBrowser, type OpenResult } from "../report/openReport.js";
 import { makeRedactor } from "../report/redact.js";
 import { configureWorkRoot } from "../workspace/workRoot.js";
 
-const USAGE = "usage: npm run nightshift:report -- <run-id> [--notify] [--out <dir>] [--runs-root <dir>]";
+const USAGE = "usage: npm run nightshift:report -- [run-id] [--open] [--notify] [--out <dir>] [--runs-root <dir>]   (default run: the newest)";
 
 export interface ReportArgs {
-  readonly runId: string;
+  /** Null: the newest run in the runs folder. */
+  readonly runId: string | null;
   readonly notify: boolean;
+  readonly open: boolean;
   readonly outDir: string | null;
   readonly runsRoot: string | null;
 }
@@ -21,11 +25,13 @@ export interface ReportArgs {
 export function parseReportArgs(argv: readonly string[]): ReportArgs | string {
   let runId: string | null = null;
   let notify = false;
+  let open = false;
   let outDir: string | null = null;
   let runsRoot: string | null = null;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
     if (arg === "--notify") notify = true;
+    else if (arg === "--open") open = true;
     else if (arg === "--out" || arg === "--runs-root") {
       const value = argv[i + 1];
       if (!value || value.startsWith("--")) return `${arg} needs a folder.`;
@@ -36,11 +42,27 @@ export function parseReportArgs(argv: readonly string[]): ReportArgs | string {
     else if (runId === null) runId = arg;
     else return `Unexpected argument ${arg}.`;
   }
-  if (runId === null) return "Missing the run id.";
-  return { runId, notify, outDir, runsRoot };
+  return { runId, notify, open, outDir, runsRoot };
 }
 
-export async function main(argv: readonly string[], env: NodeJS.ProcessEnv, fetchImpl: FetchLike, log: (line: string) => void): Promise<number> {
+export interface ReportDeps {
+  readonly fetch: FetchLike;
+  readonly log: (line: string) => void;
+  /** Opens a file:// URL; may fail or throw, which is never fatal. */
+  readonly open?: (url: string) => Promise<OpenResult>;
+}
+
+async function tryOpen(url: string, open: NonNullable<ReportDeps["open"]>): Promise<string | null> {
+  try {
+    const result = await open(url);
+    return result.ok ? null : result.message;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+export async function main(argv: readonly string[], env: NodeJS.ProcessEnv, deps: ReportDeps): Promise<number> {
+  const { log } = deps;
   const args = parseReportArgs(argv);
   if (typeof args === "string") {
     log(`${args}\n${USAGE}`);
@@ -48,23 +70,37 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv, fetc
   }
   const runsRoot = args.runsRoot ? resolve(args.runsRoot) : resolveRunsRoot(env);
   const redact = makeRedactor({ env, repoRoots: [NIGHTSHIFT_PACKAGE_ROOT] });
+  const runId = args.runId ?? newestRunId(runsRoot);
+  if (runId === null) {
+    log(`No runs found in ${runsRoot}. Start one with npm run nightshift, or name a run id.`);
+    return 1;
+  }
   try {
-    const result = generateReport({ runsRoot, runId: args.runId, env, nightShiftRoot: NIGHTSHIFT_PACKAGE_ROOT, ...(args.outDir ? { outDir: resolve(args.outDir) } : {}) });
+    const result = generateReport({ runsRoot, runId, env, nightShiftRoot: NIGHTSHIFT_PACKAGE_ROOT, ...(args.outDir ? { outDir: resolve(args.outDir) } : {}) });
     const shown = (path: string): string => {
       const fromHere = relative(process.cwd(), path);
       return redact(fromHere && !fromHere.startsWith("..") ? fromHere : path);
     };
-    log(`Wrote ${shown(result.htmlPath)}`);
-    log(`      ${shown(result.markdownPath)}`);
-    log(`      ${shown(result.jsonPath)}`);
+    log(`Report for ${runId}:`);
+    log(`  ${shown(result.markdownPath)}`);
+    log(`  ${shown(result.jsonPath)}`);
+    if (result.latestPath) log(`  ${shown(result.latestPath)} (always opens the newest run's report)`);
     if (args.notify) {
       if (!env.DISCORD_WEBHOOK_URL?.trim() && !env.SLACK_WEBHOOK_URL?.trim()) {
         log("--notify: neither DISCORD_WEBHOOK_URL nor SLACK_WEBHOOK_URL is set; nothing was sent.");
       } else {
         const summary = buildNotifySummary(result.data, shown(result.htmlPath));
-        for (const outcome of await postNotifications(env, summary, fetchImpl)) log(outcome.message);
+        for (const outcome of await postNotifications(env, summary, deps.fetch)) log(outcome.message);
       }
     }
+    if (args.open) {
+      const failure = await tryOpen(result.reportUrl, deps.open ?? openInBrowser);
+      if (failure) log(`--open: could not open a browser (${redact(failure)}); open the link below instead.`);
+    }
+    // Last, on their own lines, so the link is easy to find and click: the plain path, then the file:// URL.
+    log(`Report file: ${result.htmlPath}`);
+    log("Report ready:");
+    log(`  ${result.reportUrl}`);
     return 0;
   } catch (error) {
     let message = `Report failed: ${String(error)}`;
@@ -77,11 +113,11 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv, fetc
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
   loadRepoDotenv();
-  // The report's only process is read-only git, run in its temp copy of the run folder, which lives
-  // under the OS temp folder: never in the target's checkout or in the live run's .work.
+  // The report's only processes are read-only git, run in its temp copy of the run folder, and the
+  // browser opener; both start from the OS temp folder, never the target's checkout or a live run's .work.
   configureWorkRoot(tmpdir());
-  const fetchImpl: FetchLike = (url, init) => fetch(url, init);
-  main(process.argv.slice(2), process.env, fetchImpl, (line) => console.log(line))
+  const deps: ReportDeps = { fetch: (url, init) => fetch(url, init), log: (line) => console.log(line) };
+  main(process.argv.slice(2), process.env, deps)
     .then((code) => {
       process.exitCode = code;
     })

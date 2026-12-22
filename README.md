@@ -288,11 +288,47 @@ candidate ──► confirmed_flaky ──► fixing ──► fixed
 
 ## Reading the results
 
+### Open the report
+
+When a run ends (its hours are used up, you stop it, or it fails), Night Shift writes an HTML report
+by itself and logs where it is: a `report_ready path=file:///...` line in `runs/night-shift.log`. To
+make (or remake) a report yourself, any time after a run:
+
+```bash
+npm run nightshift:report                    # the newest run
+npm run nightshift:report -- <run-id>        # a particular run
+npm run nightshift:report -- --open          # and open it in your browser
+```
+
+The last lines it prints are the report's path and a link you can click in most terminals:
+
+```text
+Report file: /Users/you/night-shift/runs/run-20261222-161000/report/index.html
+Report ready:
+  file:///Users/you/night-shift/runs/run-20261222-161000/report/index.html
+```
+
+The link is percent-encoded, so a folder name with spaces still works (`my%20projects`). If your
+terminal doesn't make it clickable, paste it into the browser's address bar. `--open` uses your
+system's own opener (`open` on macOS, `xdg-open` on Linux, `start` on Windows). If that fails, the
+command still succeeds and you open the link yourself.
+
+**Bookmark `runs/latest-report.html` once.** It's a tiny page that forwards to the newest run's
+report, and it is rewritten every time a report is made. The report is a single file with no
+server and no network requests, so it opens straight from disk, even offline.
+
+Other options: `--notify` also posts a short summary to `DISCORD_WEBHOOK_URL` or
+`SLACK_WEBHOOK_URL`; `--out <dir>` writes the report somewhere else (needed for a run that is still
+running).
+
+### The run folder
+
 Everything about a run is in `runs/<run-id>/`. You do not need to open most of these files.
 
 | File | What it is |
 | --- | --- |
-| `morning-report.md` | **Start here.** Stop reason, spend, crashes per worker, and counts of flaky, fixed, needs-a-human and broken tests. Written when the run stops. |
+| `report/index.html` | **Start here.** The night as a page: a timeline, what needs you, a logbook with a case file and diff per test, and an honest list of what went wrong. |
+| `morning-report.md` | The same report in plain text. Stop reason, spend, crashes per worker, and counts of flaky, fixed, needs-a-human and broken tests. Written when the run stops. |
 | `attempts/*.diff` | One diff per Fixer attempt that changed something, kept even when the fix was rejected. |
 | `events.jsonl` | The full log: one JSON line per event, never rewritten. Useful for digging into one task. |
 | `run.json` | The run's record: model, budget, hours, deadline, status. |
@@ -339,6 +375,7 @@ Shift generates for its own test runs (`phpunit.nightshift.xml`, `.env.testing`)
 | `npm run nightshift -- --resume <run-id> --override-model` | Continues it with the model, budget and hours now set in `.env` or the shell (see below). |
 | `npm run pull-the-plug -- [wait-seconds]` | A crash drill: starts a run, `kill -9`s every process, resumes, and prints `PASS` or `FAIL`. |
 | `npm run reconcile -- <run-id> <kill-time>` | The check the drill uses: no task may change state while no process was alive. |
+| `npm run nightshift:report -- [run-id] [--open]` | Writes the HTML report for a run (default: the newest) and prints a clickable link to it. See [Open the report](#open-the-report). |
 
 To stop a run, press **Ctrl-C** (or send `SIGTERM`). The workers finish or give back their current
 task, the run is marked stopped, and the morning report is written.

@@ -159,6 +159,11 @@ describe("nightshift main (real child processes, --fake-model)", () => {
       expect(humanLog).toContain(`run=${runId} run_started`);
       expect(humanLog).toContain(`run=${runId} run_stopped deadline_reached`);
       expect(humanLog).not.toMatch(/round_|cycle_|heartbeat/);
+      // the supervisor writes the HTML report itself when the run ends, and says where
+      expect(humanLog).toContain(`run=${runId} report_ready path=file:///`);
+      expect(events.filter((e) => e.type === "report_failed")).toEqual([]);
+      expect(existsSync(join(runsRoot, runId, "report", "index.html"))).toBe(true);
+      expect(readFileSync(join(runsRoot, "latest-report.html"), "utf8")).toContain(`url=${runId}/report/index.html`);
 
       expect(events.some((e) => e.agent === "supervisor" && e.type === "run_started")).toBe(true);
       expect(events.some((e) => e.agent === "hunter" && e.type === "worker_ready")).toBe(true);
@@ -256,7 +261,9 @@ describe("nightshift main (real child processes, --fake-model)", () => {
       expect(loadRun(runsRoot, runId!).stopReason).toBe("deadline_reached");
       const afterUsedUp = readRunEvents();
       expect(afterUsedUp.find((e) => e.type === "run_resumed")?.detail).toContain("remainingHours=0.0000");
-      expect(afterUsedUp.at(-1)).toMatchObject({ type: "run_stopped", detail: "deadline_reached" });
+      // the run stops, then the supervisor writes its report: report_ready is the one event after run_stopped
+      expect(afterUsedUp.at(-2)).toMatchObject({ type: "run_stopped", detail: "deadline_reached" });
+      expect(afterUsedUp.at(-1)?.type).toBe("report_ready");
       const usedUpSession = afterUsedUp.slice(afterUsedUp.findIndex((e) => e.type === "run_resumed"));
       expect(usedUpSession.some((e) => e.type === "worker_started")).toBe(false);
 

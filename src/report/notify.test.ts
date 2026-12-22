@@ -17,7 +17,7 @@ function data(): ReportData {
 
 describe("buildNotifySummary", () => {
   it("has the headline, the counts and only the top 3 actions", () => {
-    const text = buildNotifySummary(data(), "runs/run-1/morning-report.html");
+    const text = buildNotifySummary(data(), "runs/run-1/report/index.html");
     expect(text).toContain("While you slept, Night Shift watched drop2 for 6 h 0 m.");
     expect(text).toContain("Found 3 · fixed 1 · left for you 2 · ghosts 1 · broken 0 · spent $0.42 of $3.00");
     expect(text).toContain("2. T2Test::it 2 (planted)");
@@ -50,8 +50,8 @@ describe("postNotifications", () => {
 
 describe("parseReportArgs", () => {
   it("reads the run id and options, and names what is wrong", () => {
-    expect(parseReportArgs(["run-1", "--notify", "--out", "/reports/x"])).toEqual({ runId: "run-1", notify: true, outDir: "/reports/x", runsRoot: null });
-    expect(parseReportArgs([])).toBe("Missing the run id.");
+    expect(parseReportArgs(["run-1", "--notify", "--out", "/reports/x"])).toEqual({ runId: "run-1", notify: true, open: false, outDir: "/reports/x", runsRoot: null });
+    expect(parseReportArgs(["--open"])).toEqual({ runId: null, notify: false, open: true, outDir: null, runsRoot: null });
     expect(parseReportArgs(["run-1", "--out"])).toBe("--out needs a folder.");
     expect(parseReportArgs(["run-1", "--loud"])).toBe("Unknown option --loud.");
     expect(parseReportArgs(["a", "b"])).toBe("Unexpected argument b.");

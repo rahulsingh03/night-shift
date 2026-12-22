@@ -204,7 +204,9 @@ describe("a normal run", () => {
     expect(html).not.toMatch(/@import/i);
     expect(compact).not.toMatch(/url\(["']?(?:https?:)?\/\//i);
     expect(html).not.toMatch(/<link\b|<iframe\b|<img\b/i);
-    expect(html).toContain('href="../../README.md"');
+    // No server needed: no absolute or file: asset URLs either, only page anchors and relative links.
+    expect(compact).not.toMatch(/(?:src|href)=["']?(?:\/|file:)/i);
+    expect(html).toContain('href="../../../README.md"');
   });
 
   it("reads a copy: the run folder is unchanged and the temp copy is removed", () => {
@@ -213,8 +215,9 @@ describe("a normal run", () => {
     report("run-normal", { outDir: out });
     expect(readdirSync(join(runsRoot, "run-normal")).sort()).toEqual(before);
     expect(readdirSync(join(root, "tmp"))).toEqual([]);
-    expect(readdirSync(out).sort()).toEqual(["morning-report.html", "morning-report.json", "morning-report.md"]);
-    expect(readFileSync(join(out, "morning-report.html"), "utf8")).toContain('href="../night-shift/README.md"');
+    expect(readdirSync(out).sort()).toEqual(["morning-report.json", "morning-report.md", "report"]);
+    expect(readdirSync(join(out, "report"))).toEqual(["index.html"]);
+    expect(readFileSync(join(out, "report", "index.html"), "utf8")).toContain('href="../../night-shift/README.md"');
   });
 });
 
