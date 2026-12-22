@@ -505,11 +505,22 @@ export type IntegrityOptions = Pick<
  * (phpunit.nightshift.xml only when the worktree has a phpunit.xml to derive it from; vendor/ only
  * when materializeVendor has something to build it from). Returns the names it had to regenerate,
  * so the caller can log a repair -- an empty list means nothing was missing.
+ *
+ * `refreshConfig` also rewrites a phpunit.nightshift.xml that no longer matches phpunit.xml: one
+ * derived from an older commit can lack a whole test suite (run-20261222-112808's Fixer found no
+ * tests/Flaky). Pass it only at the pinned commit, so an agent's edit to phpunit.xml never counts.
  */
-export function ensureWorktreeIntegrity(appPath: string, env: WorktreeEnv, options: IntegrityOptions): string[] {
+export function ensureWorktreeIntegrity(
+  appPath: string,
+  env: WorktreeEnv,
+  options: IntegrityOptions,
+  { refreshConfig = false }: { readonly refreshConfig?: boolean } = {}
+): string[] {
   const repaired: string[] = [];
-  if (!existsSync(join(appPath, "phpunit.nightshift.xml")) && writeNightShiftPhpunitConfig(appPath) !== null) {
-    repaired.push("phpunit.nightshift.xml");
+  const configPath = join(appPath, "phpunit.nightshift.xml");
+  const previousConfig = existsSync(configPath) ? readFileSync(configPath, "utf8") : null;
+  if ((previousConfig === null || refreshConfig) && writeNightShiftPhpunitConfig(appPath) !== null) {
+    if (readFileSync(configPath, "utf8") !== previousConfig) repaired.push("phpunit.nightshift.xml");
   }
   if (!existsSync(join(appPath, ".env.testing"))) {
     writeEnvTesting(appPath, env, options);

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { EventLog } from "../events/EventLog.js";
+import { ORDER_CHECK_SEEDS } from "../hunter/classify.js";
 import { QueueStore } from "../queue/QueueStore.js";
 import { PestRunner } from "../testrunner/PestRunner.js";
 import { resolvePinnedCommit } from "../workspace/isolation.js";
@@ -197,6 +198,73 @@ describe("attemptOneFix", () => {
     expect(task.attempts).toBe(MAX_FIX_ATTEMPTS);
   });
 
+  it("starts every attempt at the pinned commit with a rebuilt config, wherever the worktree was left", async () => {
+    writeFileSync(join(worktreePath, "tests", "FooTest.php"), "<?php // an earlier run's commit\n", "utf8");
+    git(["-c", "user.email=t@t.local", "-c", "user.name=T", "commit", "-qam", "elsewhere"], worktreePath);
+    const elsewhere = git(["rev-parse", "HEAD"], worktreePath);
+    git(["checkout", "-q", "--detach"], worktreePath);
+    const checks: { refreshConfig: boolean | undefined; head: string }[] = [];
+    let headDuringFix = "";
+    const agent: FixerAgent = {
+      attemptFix: async () => {
+        headDuringFix = git(["rev-parse", "HEAD"], worktreePath);
+      },
+    };
+
+    await attemptOneFix(
+      baseContext(agent, 1, {
+        ensureWorkspaceIntegrity: (options) => {
+          checks.push({ refreshConfig: options?.refreshConfig, head: git(["rev-parse", "HEAD"], worktreePath) });
+          return [];
+        },
+      })
+    );
+
+    expect(elsewhere).not.toBe(baseCommit);
+    expect(headDuringFix).toBe(baseCommit);
+    expect(checks[0]).toEqual({ refreshConfig: true, head: baseCommit });
+    expect(checks.slice(1).every((check) => check.refreshConfig === false)).toBe(true); // never after the agent's edits
+  });
+
+  it("\"No tests found\" sends the task straight to needs_human (test_not_found) and releases it; the next task goes on", async () => {
+    const noTests: FixerContext["runner"] = {
+      run: () =>
+        Promise.resolve({ exitCode: 1, timedOut: false, cases: [], output: "\n   INFO  No tests found.\n\n", stderr: "", durationMs: 1, command: "fake" }),
+    };
+    queue.registerCandidate("FooTest::second");
+    queue.confirmFlaky("FooTest::second", { flakeRate: 0.1, category: "race", notes: "n" });
+
+    const result = await attemptOneFix(baseContext(new FakeFixerAgent(), 1, { runner: noTests }));
+
+    expect(result.outcome).toBe("needs_human");
+    expect(result.infrastructureKind).toBeUndefined();
+    const task = queue.getByTestId(result.testId!)!;
+    expect(task).toMatchObject({ state: "needs_human", claimedBy: null, leaseExpiresAt: null });
+    expect(task.notes).toMatch(/^test_not_found: /);
+    const next = await attemptOneFix(baseContext(new FakeFixerAgent(), 1));
+    expect(new Set([result.testId, next.testId])).toEqual(new Set(["FooTest::it is flaky", "FooTest::second"]));
+  });
+
+  it("checks an order-dependent test's fix on the seeds that exposed it", async () => {
+    queue.registerCandidate("FooTest::ordered");
+    queue.confirmFlaky("FooTest::ordered", { flakeRate: 0.4, category: "order_dependent", notes: "n" });
+    const first = queue.claimForFixing("other", 60_000)!; // leaves only the order-dependent one
+    expect(first.testId).toBe("FooTest::it is flaky");
+    const seeds: number[] = [];
+    const runner: FixerContext["runner"] = {
+      run: (options) => {
+        if (options.randomOrderSeed !== undefined) seeds.push(options.randomOrderSeed);
+        const cases = [{ classname: "FooTest", name: "ordered", status: "passed" as const }];
+        return Promise.resolve({ exitCode: 0, timedOut: false, cases, output: "", stderr: "", durationMs: 1, command: "fake" });
+      },
+    };
+    writeFileSync(join(worktreePath, "tests", "FooTest.php"), TEST_SOURCE_BEFORE.replace("it is flaky", "ordered"), "utf8");
+    git(["-c", "user.email=t@t.local", "-c", "user.name=T", "commit", "-qam", "ordered"], worktreePath);
+    const pinned = git(["rev-parse", "HEAD"], worktreePath);
+    await attemptOneFix(baseContext(new FakeFixerAgent(), 0, { runner, baseCommit: pinned, verifierOptions: { isolatedRuns: 1, fullSuiteRuns: 5 } }));
+    expect(seeds).toEqual([...ORDER_CHECK_SEEDS]);
+  });
+
   it("logs a failure's error text once, cut to 5 lines; retrying and needs_human point to that event", async () => {
     const trace = Array.from({ length: 9 }, (_, i) => `trace line ${i + 1}`).join("\n");
     const runner: FixerContext["runner"] = {
@@ -282,14 +350,32 @@ describe("attemptOneFix", () => {
       expect(repairs).toContain("phpunit.nightshift.xml");
     });
 
-    it("an infrastructure failure refunds the attempt and logs the redacted stdout tail", async () => {
+    it("infrastructure failures use up the task's attempts: needs_human after 3, and the next task goes on", async () => {
+      queue.registerCandidate("FooTest::second");
+      for (let i = 1; i <= MAX_FIX_ATTEMPTS; i += 1) {
+        const result = await attemptOneFix(configAwareContext());
+        expect(result).toMatchObject({ testId: "FooTest::it is flaky", infrastructureKind: "runner" });
+        expect(result.outcome).toBe(i < MAX_FIX_ATTEMPTS ? "infrastructure_failure" : "needs_human");
+      }
+      const task = queue.getByTestId("FooTest::it is flaky")!;
+      expect(task).toMatchObject({ state: "needs_human", claimedBy: null, attempts: MAX_FIX_ATTEMPTS });
+      expect(task.notes).toMatch(/^infrastructure_failure: /);
+      const logged = readFileSync(join(root, "runs", "r1", "events.jsonl"), "utf8");
+      expect(logged).toMatch(/"type":"needs_human","detail":"attempt=3\/3 reason=infrastructure_failure /);
+
+      queue.confirmFlaky("FooTest::second", { flakeRate: 0.1, category: "race", notes: "n" });
+      expect((await attemptOneFix(configAwareContext())).testId).toBe("FooTest::second");
+      expect(queue.getByTestId("FooTest::second")?.attempts).toBe(1); // counted per task
+    });
+
+    it("an infrastructure failure counts as an attempt and logs the redacted stdout tail", async () => {
       // no generated files at all: pest exits 2 with its config error on stdout
       const result = await attemptOneFix(configAwareContext());
 
       expect(result.outcome).toBe("infrastructure_failure");
       const task = queue.getByTestId("FooTest::it is flaky")!;
       expect(task.state).toBe("confirmed_flaky");
-      expect(task.attempts).toBe(0); // infrastructure failures never consume an attempt
+      expect(task.attempts).toBe(1);
       expect(result.detail).toContain("stdoutTail=");
       expect(result.detail).toContain("Could not read XML");
       expect(result.detail).not.toContain(fakeCredential);

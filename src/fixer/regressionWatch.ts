@@ -89,7 +89,8 @@ function verifyFix(ctx: FixerContext, task: TaskRecord): Promise<VerifierResult>
 function conclude(ctx: FixerContext, task: TaskRecord, verdict: VerifierResult): FixerStepResult {
   const { testId } = task;
   if (verdict.reason === "infrastructure_failure") {
-    // Says nothing about the fix: it stays fixed and due, and the worker's backoff/halt applies.
+    // Says nothing about the fix: it stays fixed, and is checked again at the next interval.
+    ctx.queue.recordFixedCheck(task.id);
     const detail = `during regression check: ${verdict.detail ?? "no detail"}`;
     ctx.events.write({ agent: "fixer", task: testId, type: "infrastructure_failure", detail });
     return { outcome: "infrastructure_failure", testId, detail, ...(verdict.infrastructureKind ? { infrastructureKind: verdict.infrastructureKind } : {}) };

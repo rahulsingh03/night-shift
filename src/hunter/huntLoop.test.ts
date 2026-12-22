@@ -309,7 +309,7 @@ describe("runHuntCycle / runHuntLoop", () => {
       expect(task?.notes).toContain("afterReset passed=8 failed=0"); // the whole adaptive budget
       expect(tallies.get("FooTest::c")).toBeNull();
       const events = readEvents(eventsPath);
-      expect(events.find((e) => e.type === "flake_classified")?.detail).toMatch(/^verdict=unstable_environment afterReset passed=8 failed=0 .* adaptiveReruns=8\/8$/);
+      expect(events.find((e) => e.type === "flake_classified")?.detail).toMatch(/^verdict=unstable_environment afterReset passed=8 failed=0 .* adaptiveReruns=8\/8 orderCheck seeds=700000,700001,700002,700003,700004 passed=5 failed=0 notRun=0 failingSeeds=none$/);
       expect(events.some((e) => e.type === "marked_unstable_environment")).toBe(true);
       expect(events.some((e) => e.type === "confirmed_flaky")).toBe(false);
     });
@@ -326,11 +326,13 @@ describe("runHuntCycle / runHuntLoop", () => {
       expect(events.find((e) => e.type === "flake_classified")?.detail).toMatch(/passed=5 failed=1 .*adaptiveReruns=6\/8$/);
     });
 
-    it("by default gives an unreproduced failure 50 reruns in total before unstable_environment", async () => {
+    it("by default gives an unreproduced failure 50 reruns alone, then 5 fixed-seed suites, before unstable_environment", async () => {
       let reruns = 0;
+      const seeds: number[] = [];
       const runner: TestRunner = {
-        run: () => {
-          reruns += 1;
+        run: (options) => {
+          if (options.randomOrderSeed === undefined) reruns += 1;
+          else seeds.push(options.randomOrderSeed);
           return Promise.resolve({
             exitCode: 0,
             timedOut: false,
@@ -346,6 +348,38 @@ describe("runHuntCycle / runHuntLoop", () => {
       tallies.record("FooTest::c", "failed", "once");
       expect(await confirmSuspectedFlaky({ ...ctx, runner }, "FooTest::c")).toBe("unstable_environment");
       expect(reruns).toBe(50);
+      expect(seeds).toEqual([700_000, 700_001, 700_002, 700_003, 700_004]);
+    });
+
+    it("a test that passes alone but fails in some fixed-seed suites is order_dependent, and is enqueued", async () => {
+      const runner: TestRunner = {
+        run: ({ randomOrderSeed }) => {
+          const status = randomOrderSeed === 700_001 || randomOrderSeed === 700_003 ? ("failed" as const) : ("passed" as const);
+          return Promise.resolve({
+            exitCode: status === "passed" ? 0 : 1,
+            timedOut: false,
+            cases: [{ name: "c", classname: "FooTest", status, message: "currency is EUR" }],
+            output: "",
+            stderr: "",
+            durationMs: 1,
+            command: "fake",
+          });
+        },
+      };
+      queue.registerCandidate("FooTest::c");
+      tallies.record("FooTest::c", "failed", "once");
+
+      expect(await confirmSuspectedFlaky({ ...ctx, runner, confirmationRuns: 4, adaptiveConfirmationRuns: 6 }, "FooTest::c")).toBe("order_dependent");
+
+      const events = readEvents(eventsPath);
+      expect(events.find((e) => e.type === "flake_classified")?.detail).toMatch(
+        /^verdict=order_dependent afterReset passed=6 failed=0 .* orderCheck seeds=700000,700001,700002,700003,700004 passed=3 failed=2 notRun=0 failingSeeds=700001,700003$/
+      );
+      expect(events.some((e) => e.detail === "mode=order_check seed=700001 result=failed")).toBe(true);
+      // the measured category survives whatever the model thinks
+      queue.recordHypothesis("FooTest::c", { category: "race", notes: "a race" });
+      const claimed = queue.claimForFixing("fixer-1", 60_000);
+      expect(claimed).toMatchObject({ testId: "FooTest::c", category: "order_dependent", flakeRate: 0.4 });
     });
 
     it("a failed reset is an infrastructure failure: nothing is confirmed, the test stays a candidate", async () => {
@@ -361,6 +395,30 @@ describe("runHuntCycle / runHuntLoop", () => {
       expect(infra?.detail).toContain("mode=state_reset");
       expect(infra?.detail).toContain("migrate:fresh exited 1");
     });
+  });
+
+  it.each([
+    ["timeouts of one test", { exitCode: -1, timedOut: true, output: "" }],
+    ["connectivity failures with a working full-suite run in between", { exitCode: 1, timedOut: false, output: "Connection refused" }],
+  ])("%s never add up to a halt", async (_name, isolated) => {
+    const base = { stderr: "", durationMs: 1, command: "fake" };
+    const runner: TestRunner = {
+      run: (options) =>
+        Promise.resolve(
+          options.filter === undefined
+            ? { ...base, exitCode: 0, timedOut: false, output: "", cases: [{ name: "a", classname: "FooTest", status: "passed" as const }] }
+            : { ...base, ...isolated, cases: [] }
+        ),
+    };
+    let calls = 0;
+    const next = await runHuntLoop({ ...ctx, runner, minRounds: 100 }, 1000, () => (calls += 1) > 7, 0, 1, {
+      minCycleIntervalMs: 0,
+      sleep: () => Promise.resolve(),
+    });
+    expect(next).toBe(7);
+    const events = readEvents(eventsPath);
+    expect(events.filter((e) => e.type === "infrastructure_failure")).toHaveLength(7);
+    expect(events.some((e) => e.type === "worker_halted")).toBe(false);
   });
 
   it("a cycle that throws an unexpected (non-infrastructure) error never kills the worker until 5 in a row", async () => {

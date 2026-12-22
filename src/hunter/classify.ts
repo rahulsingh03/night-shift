@@ -4,6 +4,9 @@ export type Classification = "pending" | "ignore" | "flaky" | "broken";
 
 export const MIN_ROUNDS = 10;
 
+/** Fixed full-suite seeds a test that passes alone is checked on; consecutive, so a Verifier run from the first covers all. */
+export const ORDER_CHECK_SEEDS = [700_000, 700_001, 700_002, 700_003, 700_004] as const;
+
 /**
  * The brief's plain-code rule, verbatim: across 10+ runs on the same commit, a test that has at
  * least one pass AND at least one fail is flaky; always-failing is broken (report only, never

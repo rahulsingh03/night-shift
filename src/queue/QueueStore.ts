@@ -236,7 +236,8 @@ export class QueueStore {
           .trim()
       );
       const notes = [...existing, ...(hypothesis ? [`${HYPOTHESIS_PREFIX} ${hypothesis}`] : [])].join("\n");
-      const setCategory = row.state === "confirmed_flaky" || row.category === null || row.category === "unknown";
+      const setCategory =
+        row.category !== "order_dependent" && (row.state === "confirmed_flaky" || row.category === null || row.category === "unknown");
       this.applyUpdate(row.id, row.state, setCategory ? { category: details.category, notes } : { notes });
       return { recorded: true, state: row.state, task: this.mustGetById(row.id) };
     });
@@ -294,16 +295,6 @@ export class QueueStore {
   /** fixing -> needs_human, after exhausting attempts. Must be called by the current holder. */
   markNeedsHuman(id: number, workerId: string, notes: string): TaskRecord {
     return this.transitionById(id, "fixing", "needs_human", workerId, { notes });
-  }
-
-  /**
-   * fixing -> confirmed_flaky without consuming an attempt: undoes the claim's `attempts + 1`, for
-   * an attempt that never got to test the fix at all (an infrastructure failure). Clears the lease.
-   */
-  returnToQueueRefundingAttempt(id: number, workerId: string, notes: string): TaskRecord {
-    const current = this.getById(id);
-    const attempts = Math.max(0, (current?.attempts ?? 1) - 1);
-    return this.transitionById(id, "fixing", "confirmed_flaky", workerId, { notes, attempts });
   }
 
   /** fixing -> confirmed_flaky: a failed attempt that still has retries left. Clears the lease. */

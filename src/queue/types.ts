@@ -27,7 +27,11 @@ export const TASK_STATES: readonly TaskState[] = [
   "unstable_environment",
 ];
 
-export type FlakeCategory = "time" | "order" | "race" | "randomness" | "external_service" | "unknown";
+/**
+ * "order_dependent" is measured by code (passes alone, fails in the full suite) and never replaced by
+ * a hypothesis; the others, including "order", are the Hunter agent's reading of the evidence.
+ */
+export type FlakeCategory = "time" | "order" | "race" | "randomness" | "external_service" | "order_dependent" | "unknown";
 
 export interface TaskRecord {
   readonly id: number;

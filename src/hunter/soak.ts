@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
-import type { EventLog, NightShiftEvent } from "../events/EventLog.js";
+import type { EventLog } from "../events/EventLog.js";
+import { readEventLines } from "../events/readEvents.js";
 import type { QueueStore } from "../queue/QueueStore.js";
 import type { HunterTallyStore } from "./HunterTallyStore.js";
 
@@ -24,21 +24,6 @@ export interface SoakMonitorOptions {
   readonly quietRounds?: number;
   readonly statusIntervalMs?: number;
   readonly clock?: () => number;
-}
-
-/** A line cut short by a kill -9 is skipped rather than ending every later status. */
-function readEventLines(path: string): NightShiftEvent[] {
-  if (!existsSync(path)) return [];
-  const events: NightShiftEvent[] = [];
-  for (const line of readFileSync(path, "utf8").split("\n")) {
-    if (line.length === 0) continue;
-    try {
-      events.push(JSON.parse(line) as NightShiftEvent);
-    } catch {
-      // incomplete line
-    }
-  }
-  return events;
 }
 
 /**
@@ -133,7 +118,7 @@ export class SoakMonitor {
     const fullSuite = events.filter((e) => e.type === "round_finished" && e.detail.includes("mode=full_suite"));
     const seeds = new Set(fullSuite.map((e) => /\bseed=(\d+)/.exec(e.detail)?.[1]));
     const newFindings = inWindow.filter((e) => FINDING_TYPES.has(e.type)).length;
-    const flaky = new Set(events.filter((e) => e.type === "flake_classified" && e.detail.includes("verdict=flaky")).map((e) => e.task));
+    const flaky = new Set(events.filter((e) => e.type === "flake_classified" && /verdict=(?:flaky|order_dependent)/.test(e.detail)).map((e) => e.task));
 
     const tasks = this.options.queue.listAll();
     const count = (state: string): number => tasks.filter((task) => task.state === state).length;

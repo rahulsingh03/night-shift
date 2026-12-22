@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { loadConfig, redactedConfigSummary } from "../config/env.js";
 import { REPORT_ROLES, writeMorningReport } from "../report/morningReport.js";
 import { loadRepoDotenv } from "../config/loadDotenv.js";
+import { firstLines } from "../events/errorText.js";
 import { EventLog } from "../events/EventLog.js";
 import { isFailedStopReason, Supervisor, type WorkerRole } from "../supervisor/Supervisor.js";
 import { checkWorkerContexts } from "../supervisor/workerContextCheck.js";
@@ -34,6 +35,16 @@ const WORKER_SCRIPTS: Record<WorkerRole, string> = {
   fixer: join(HERE, `fixerWorker.${WORKER_EXTENSION}`),
 };
 const TSX_CLI_PATH = RUNNING_FROM_TS ? createRequire(import.meta.url).resolve("tsx/cli") : null;
+
+/** The end-of-run message for a failed run: why it stopped and the last error, without opening a log. */
+export function failureBanner(runId: string, stopReason: string | null, reason: string | null, lastError: string | null): string {
+  return (
+    `\n*** Night Shift run ${runId} FAILED (${stopReason ?? "unknown"}) ***\n` +
+    `Reason: ${reason ?? "none recorded"}\n` +
+    `Last error: ${firstLines(lastError ?? "none recorded")}\n` +
+    `Full log: runs/${runId}/events.jsonl\n\n`
+  );
+}
 
 interface ParsedArgs {
   readonly resumeRunId: string | null;
@@ -223,10 +234,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   console.log(`Morning report: runs/${runId}/morning-report.md (${health.join("; ")})`);
   const stopReason = supervisor.getStopReason();
   if (isFailedStopReason(stopReason)) {
-    process.stderr.write(
-      `\n*** Night Shift run ${runId} FAILED (${stopReason}): ${supervisor.getFailureDetail() ?? "no detail"} ***\n` +
-        `*** See runs/${runId}/events.jsonl for the worker_halted / infrastructure_failure events. ***\n\n`
-    );
+    process.stderr.write(failureBanner(runId, stopReason, supervisor.getFailureDetail(), supervisor.getLastError()));
     process.exitCode = 1;
     return;
   }

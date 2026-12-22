@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { loadRun } from "../supervisor/RunStore.js";
-import { main } from "./nightshift.js";
+import { failureBanner, main } from "./nightshift.js";
 
 // Test-only helper for a fixture repo; same PATH-by-design reasoning as other gitOps-adjacent tests.
 function git(args: readonly string[], cwd: string): string {
@@ -70,6 +70,14 @@ const ENV_KEYS = [
   "NIGHTSHIFT_WORK_ROOT",
   "NIGHTSHIFT_QUEUE_DB_PATH",
 ] as const;
+
+describe("failureBanner", () => {
+  it("prints the halt reason and the last error text, cut to 5 lines", () => {
+    const banner = failureBanner("run-1", "worker_halted", "role=fixer halted after 5 failures", "1\n2\n3\n4\n5\n6");
+    expect(banner).toContain("run-1 FAILED (worker_halted)");
+    expect(banner).toContain("Reason: role=fixer halted after 5 failures\nLast error: 1\n2\n3\n4\n5\n… [1 more lines]\n");
+  });
+});
 
 describe("nightshift main (real child processes, --fake-model)", () => {
   let root: string;

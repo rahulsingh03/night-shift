@@ -3,13 +3,15 @@ import type { EventLog } from "../events/EventLog.js";
 import {
   infrastructureEvidence,
   infrastructureFailureKind,
+  isEnvironmentFailure,
+  isTestNotFound,
   type InfrastructureFailureKind,
 } from "../testrunner/infrastructureFailure.js";
 import { testId as buildTestId } from "../testrunner/junit.js";
 import type { RunTestsOptions, TestCaseResult, TestRunResult } from "../testrunner/types.js";
 import { QueueStore } from "../queue/QueueStore.js";
 import type { Classification } from "./classify.js";
-import { classify, MIN_ROUNDS } from "./classify.js";
+import { classify, MIN_ROUNDS, ORDER_CHECK_SEEDS } from "./classify.js";
 import { HunterTallyStore } from "./HunterTallyStore.js";
 import { measuredFlakeRate, measuredNotesLine } from "./flakeMeasurement.js";
 import type { SoakMonitor } from "./soak.js";
@@ -25,7 +27,9 @@ export class InfrastructureFailureError extends Error {
   constructor(
     message: string,
     readonly result: TestRunResult,
-    readonly kind: InfrastructureFailureKind = "runner"
+    readonly kind: InfrastructureFailureKind = "runner",
+    /** The full (redacted) evidence, as logged in the infrastructure_failure event. */
+    readonly detail: string = message
   ) {
     super(message);
     this.name = "InfrastructureFailureError";
@@ -49,16 +53,13 @@ function logInfrastructureFailure(
   result: TestRunResult,
   kind: InfrastructureFailureKind
 ): InfrastructureFailureError {
-  ctx.events.write({
-    agent: "hunter",
-    task,
-    type: "infrastructure_failure",
-    detail: `kind=${kind} ${round} cwd=${ctx.cwd} exit=${result.exitCode} cases=${result.cases.length} ${infrastructureEvidence(result, ctx.childEnv)}`,
-  });
+  const detail = `kind=${kind} ${round} cwd=${ctx.cwd} exit=${result.exitCode} cases=${result.cases.length} ${infrastructureEvidence(result, ctx.childEnv)}`;
+  ctx.events.write({ agent: "hunter", task, type: "infrastructure_failure", detail });
   return new InfrastructureFailureError(
     `test runner failed (${kind}): exit=${result.exitCode} cases=${result.cases.length}`,
     result,
-    kind
+    kind,
+    detail
   );
 }
 
@@ -176,6 +177,8 @@ export interface PostProcessingOutcome {
   readonly succeeded: number;
   /** Tasks whose post-processing threw; each was logged as `cycle_error` and skipped. */
   readonly errors: number;
+  /** The last of those errors' text, when there was one. */
+  readonly lastError?: string;
 }
 
 /**
@@ -194,6 +197,7 @@ export async function hypothesizeForConfirmed(
 ): Promise<PostProcessingOutcome> {
   let succeeded = 0;
   let errors = 0;
+  let lastError: string | undefined;
   for (const testIdValue of confirmedTestIds) {
     try {
       const tally = tallies.get(testIdValue);
@@ -227,10 +231,11 @@ export async function hypothesizeForConfirmed(
     } catch (error) {
       errors += 1;
       const message = error instanceof Error ? error.message : String(error);
+      lastError = message;
       events.write({ agent: "hunter", task: testIdValue, type: "cycle_error", detail: `stage=hypothesis ${message}` });
     }
   }
-  return { succeeded, errors };
+  return { succeeded, errors, ...(lastError !== undefined ? { lastError } : {}) };
 }
 
 /** Runs the full suite once with the given random seed, applies observations, and hypothesizes. */
@@ -257,25 +262,36 @@ export async function runFullSuiteRound(ctx: HunterContext, seed: number): Promi
   return outcomes;
 }
 
+/**
+ * Runs one test alone and returns its case, or null when it did not run: not found by the filter, or
+ * a failure tied to this test (such as a timeout), which is logged but must not stop the cycle or
+ * count toward the worker's halt. Only an environment failure throws.
+ */
+async function runOneTest(ctx: HunterContext, mode: "isolated" | "confirmation", testIdValue: string, filter: string): Promise<TestCaseResult | null> {
+  const label: RoundLabel = { round: `mode=${mode}`, task: testIdValue };
+  const result = await ctx.runner.run({
+    cwd: ctx.cwd,
+    filter,
+    ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
+    ...(ctx.childEnv ? { env: ctx.childEnv } : {}),
+  });
+  const kind = infrastructureFailureKind(result);
+  if (kind && !isTestNotFound(result)) {
+    const failure = logInfrastructureFailure(ctx, label, result, kind);
+    if (isEnvironmentFailure(kind)) throw failure;
+    return null;
+  }
+  const matching = result.cases.find((testCase) => buildTestId(testCase) === testIdValue);
+  logRound(ctx, label, matching?.status ?? "not_found");
+  return matching ?? null;
+}
+
 /** Runs exactly one test in isolation (no random order contention from other tests) for more evidence. */
 export async function runIsolatedRerun(ctx: HunterContext, testIdValue: string, filter: string): Promise<AppliedOutcome | null> {
   const task = ctx.queue.getByTestId(testIdValue);
   if (task && task.state !== "candidate") return null; // already past candidate; nothing to do
 
-  const runOptions: RunTestsOptions = {
-    cwd: ctx.cwd,
-    filter,
-    ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
-    ...(ctx.childEnv ? { env: ctx.childEnv } : {}),
-  };
-  const label: RoundLabel = { round: "mode=isolated", task: testIdValue };
-  const result = await ctx.runner.run(runOptions);
-  const isolatedInfraKind = infrastructureFailureKind(result);
-  if (isolatedInfraKind) {
-    throw logInfrastructureFailure(ctx, label, result, isolatedInfraKind);
-  }
-  const matching = result.cases.find((testCase) => buildTestId(testCase) === testIdValue);
-  logRound(ctx, label, matching?.status ?? "not_found");
+  const matching = await runOneTest(ctx, "isolated", testIdValue, filter);
   if (!matching) return null;
 
   const outcomes = applyObservations([matching], ctx.queue, ctx.tallies, ctx.minRounds);
@@ -332,7 +348,8 @@ export function selectSuspectedFlaky(
     .map((tally) => tally.testId);
 }
 
-export type ConfirmationVerdict = "flaky" | "unstable_environment";
+/** "order_dependent" is a kind of flaky: it is enqueued for the Fixer the same way. */
+export type ConfirmationVerdict = "flaky" | "order_dependent" | "unstable_environment";
 
 /** An InfrastructureFailureError for a failed state reset, so the hunt loop's backoff/halt applies. */
 function resetFailure(ctx: HunterContext, detail: string): InfrastructureFailureError {
@@ -355,35 +372,53 @@ interface RerunCounts {
   readonly notRun: number;
 }
 
-/** One isolated confirmation rerun; an infrastructure failure throws, a failure is added to the tally as evidence. */
-async function rerunForConfirmation(ctx: HunterContext, testIdValue: string, counts: RerunCounts): Promise<RerunCounts> {
-  const runOptions: RunTestsOptions = {
-    cwd: ctx.cwd,
-    filter: filterForTestId(testIdValue),
-    ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
-    ...(ctx.childEnv ? { env: ctx.childEnv } : {}),
-  };
-  const label: RoundLabel = { round: "mode=confirmation", task: testIdValue };
-  const result = await ctx.runner.run(runOptions);
-  const infraKind = infrastructureFailureKind(result);
-  if (infraKind) throw logInfrastructureFailure(ctx, label, result, infraKind);
-  const matching = result.cases.find((testCase) => buildTestId(testCase) === testIdValue);
-  logRound(ctx, label, matching?.status ?? "not_found");
+/** Confirmation reruns stop once this many did not run the test at all: more would only cost time. */
+const MAX_NOT_RUN = 3;
+
+/** Adds one run's case to the counts; a failure also goes to the tally, as evidence for the hypothesis. */
+function countCase(ctx: HunterContext, testIdValue: string, counts: RerunCounts, matching: TestCaseResult | null): RerunCounts {
   const status = matching ? normalizeStatus(matching.status) : null;
   if (status === "passed") return { ...counts, passed: counts.passed + 1 };
   if (status === null) return { ...counts, notRun: counts.notRun + 1 };
-  ctx.tallies.record(testIdValue, "failed", matching?.message); // more evidence for the hypothesis
+  ctx.tallies.record(testIdValue, "failed", matching?.message);
   return { ...counts, failed: counts.failed + 1 };
+}
+
+async function rerunForConfirmation(ctx: HunterContext, testIdValue: string, counts: RerunCounts): Promise<RerunCounts> {
+  return countCase(ctx, testIdValue, counts, await runOneTest(ctx, "confirmation", testIdValue, filterForTestId(testIdValue)));
+}
+
+/** Runs the full suite on each fixed seed, looking only at one test that passes when run alone. */
+async function checkOrderDependence(ctx: HunterContext, testIdValue: string): Promise<RerunCounts & { readonly failingSeeds: readonly number[] }> {
+  let counts: RerunCounts = { passed: 0, failed: 0, notRun: 0 };
+  const failingSeeds: number[] = [];
+  for (const seed of ORDER_CHECK_SEEDS) {
+    const label: RoundLabel = { round: `mode=order_check seed=${seed}`, task: testIdValue };
+    const result = await ctx.runner.run({
+      cwd: ctx.cwd,
+      randomOrderSeed: seed,
+      ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
+      ...(ctx.childEnv ? { env: ctx.childEnv } : {}),
+    });
+    const kind = infrastructureFailureKind(result);
+    if (kind) throw logInfrastructureFailure(ctx, label, result, kind);
+    const matching = result.cases.find((testCase) => buildTestId(testCase) === testIdValue) ?? null;
+    logRound(ctx, label, matching?.status ?? "not_found");
+    const failedBefore = counts.failed;
+    counts = countCase(ctx, testIdValue, counts, matching);
+    if (counts.failed > failedBefore) failingSeeds.push(seed);
+  }
+  return { ...counts, failingSeeds };
 }
 
 /**
  * The confirmation step for one suspected-flaky test: reset the role's state (its own Redis DB and
  * database, via ctx.resetState), then rerun the test in isolation `confirmationRuns` times. If the
  * failure did not reproduce, keep rerunning up to `adaptiveConfirmationRuns` in total, stopping at
- * the first failure: a rare flake needs more than 10 tries to show. Flaky only if it both passes and
- * fails after the reset; otherwise the earlier failures came from state left behind by other tests
- * or rounds, and it is marked unstable_environment (report only). Logs one flake_classified event
- * with the before/after-reset pass/fail counts either way.
+ * the first failure: a rare flake needs more than 10 tries to show. Flaky if it both passes and
+ * fails after the reset. If it only ever passes alone, the full suite runs on {@link ORDER_CHECK_SEEDS}:
+ * failing there means order_dependent, enqueued like any flaky test. Otherwise it is marked
+ * unstable_environment (report only). Logs one flake_classified event with all the counts either way.
  */
 export async function confirmSuspectedFlaky(ctx: HunterContext, testIdValue: string): Promise<ConfirmationVerdict | null> {
   const before = ctx.tallies.get(testIdValue);
@@ -401,10 +436,10 @@ export async function confirmSuspectedFlaky(ctx: HunterContext, testIdValue: str
   const runs = ctx.confirmationRuns ?? DEFAULT_CONFIRMATION_RUNS;
   const budget = ctx.adaptiveConfirmationRuns ?? DEFAULT_ADAPTIVE_CONFIRMATION_RUNS;
   let counts: RerunCounts = { passed: 0, failed: 0, notRun: 0 };
-  for (let i = 0; i < runs; i += 1) counts = await rerunForConfirmation(ctx, testIdValue, counts);
+  for (let i = 0; i < runs && counts.notRun < MAX_NOT_RUN; i += 1) counts = await rerunForConfirmation(ctx, testIdValue, counts);
 
   let adaptive = "";
-  if (counts.failed === 0 && counts.passed > 0 && budget > runs) {
+  if (counts.failed === 0 && counts.passed > 0 && counts.notRun < MAX_NOT_RUN && budget > runs) {
     ctx.events.write({
       agent: "hunter",
       task: testIdValue,
@@ -412,21 +447,28 @@ export async function confirmSuspectedFlaky(ctx: HunterContext, testIdValue: str
       detail: `not reproduced in ${runs} reruns (passed=${counts.passed} failed=0 notRun=${counts.notRun}); beforeReset passed=${before.passed} failed=${before.failed}; budget=${budget} reruns in total`,
     });
     let used = runs;
-    for (; used < budget && counts.failed === 0; used += 1) counts = await rerunForConfirmation(ctx, testIdValue, counts);
+    for (; used < budget && counts.failed === 0 && counts.notRun < MAX_NOT_RUN; used += 1) counts = await rerunForConfirmation(ctx, testIdValue, counts);
     adaptive = ` adaptiveReruns=${used}/${budget}`;
   }
 
   const { passed, failed, notRun } = counts;
-  const verdict: ConfirmationVerdict = passed > 0 && failed > 0 ? "flaky" : "unstable_environment";
-  const evidence = `afterReset passed=${passed} failed=${failed} notRun=${notRun} beforeReset passed=${before.passed} failed=${before.failed} reset=${reset}${adaptive}`;
+  const order = passed > 0 && failed === 0 ? await checkOrderDependence(ctx, testIdValue) : null;
+  let verdict: ConfirmationVerdict = "unstable_environment";
+  if (passed > 0 && failed > 0) verdict = "flaky";
+  else if (order && order.failed > 0) verdict = "order_dependent";
+  const orderReport = order
+    ? ` orderCheck seeds=${ORDER_CHECK_SEEDS.join(",")} passed=${order.passed} failed=${order.failed} notRun=${order.notRun} failingSeeds=${order.failingSeeds.join(",") || "none"}`
+    : "";
+  const evidence = `afterReset passed=${passed} failed=${failed} notRun=${notRun} beforeReset passed=${before.passed} failed=${before.failed} reset=${reset}${adaptive}${orderReport}`;
   ctx.events.write({ agent: "hunter", task: testIdValue, type: "flake_classified", detail: `verdict=${verdict} ${evidence}` });
 
-  if (verdict === "flaky") {
-    // The rate is computed here, from the after-reset counts only: never from a model's text.
-    const measurement = { passed, failed };
+  if (verdict !== "unstable_environment") {
+    // The rate is computed here, from the after-reset counts only: never from a model's text. An
+    // order-dependent test never fails alone, so its rate is over the full-suite runs.
+    const measurement = verdict === "order_dependent" && order ? { passed: order.passed, failed: order.failed } : { passed, failed };
     ctx.queue.confirmFlaky(testIdValue, {
       flakeRate: measuredFlakeRate(measurement),
-      category: "unknown",
+      category: verdict === "order_dependent" ? "order_dependent" : "unknown",
       notes: `${measuredNotesLine(measurement, evidence)}\nawaiting hypothesis`,
     });
   } else {

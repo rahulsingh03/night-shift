@@ -8,7 +8,7 @@ import { writeMorningReport } from "../report/morningReport.js";
 import { createRun, loadRun, resumeRun } from "./RunStore.js";
 import { SpendLedger } from "./spendLedger.js";
 import { isFailedStopReason, Supervisor, type SupervisedProcess, type WorkerRole } from "./Supervisor.js";
-import { WORKER_HALTED_EXIT_CODE } from "./workerHalt.js";
+import { haltDetail, WORKER_HALTED_EXIT_CODE } from "./workerHalt.js";
 
 let nextFakePid = 1;
 
@@ -340,6 +340,21 @@ describe("Supervisor", () => {
     const failed = logged.find((e) => e.type === "run_failed");
     expect(failed?.detail).toContain("reason=worker_halted");
     expect(logged.findIndex((e) => e.type === "run_failed")).toBeLessThan(logged.findIndex((e) => e.type === "run_stopped"));
+  });
+
+  it("reports the halting worker's own reason and last error, not its leftover stderr", () => {
+    const supervisor = makeSupervisor();
+    supervisor.start();
+    const fixer = processes.fixer[0]!;
+    fixer.stderr.emit("data", "HEAD is now at ec73fe5 remove: tracker\n");
+    events.write({ agent: "fixer", task: null, type: "worker_halted", detail: haltDetail("halted after 5 failures", "Connection refused") });
+    fixer.exit(WORKER_HALTED_EXIT_CODE);
+
+    expect(supervisor.getFailureDetail()).toBe("role=fixer halted after 5 failures");
+    expect(supervisor.getLastError()).toBe("Connection refused");
+    const crashed = loggedEvents().find((e) => e.type === "worker_crashed");
+    expect(crashed?.detail).toContain("lastError=halted after 5 failures");
+    expect(crashed?.detail).not.toContain("HEAD is now");
   });
 
   it("deadline and budget stops are not failures; worker_exhausted is", () => {

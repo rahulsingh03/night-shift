@@ -155,7 +155,7 @@ export function buildFixerResources(config: NightShiftConfig, runId: string, bas
     childEnv,
     baseline: { cachePath: paths.fixerBaselinePath },
     preservedPaths: config.targetClonePaths,
-    ensureWorkspaceIntegrity: () => {
+    ensureWorkspaceIntegrity: (integrityOptions) => {
       const repaired = [
         ...ensureWorktreeIntegrity(paths.fixerAppPath, worktreeEnv("fixer", config), {
           targetRepoPath: config.targetRepoPath,
@@ -164,7 +164,7 @@ export function buildFixerResources(config: NightShiftConfig, runId: string, bas
           dbPort: config.dbPort,
           redisHost: config.redisHost,
           redisPort: config.redisPort,
-        }),
+        }, integrityOptions),
       ];
       if (config.targetClonePaths.length > 0) {
         const clone = cloneTargetAssets({

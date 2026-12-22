@@ -9,7 +9,15 @@ import type { InfrastructureFailureKind } from "../testrunner/infrastructureFail
 import { Verifier } from "../verifier/Verifier.js";
 import { infrastructureEvidence } from "../testrunner/infrastructureFailure.js";
 import { ensureSuiteBaseline, loadCachedBaseline } from "../verifier/baseline.js";
-import { abandonFixAttempt, commitAll, createFixBranch, isCleanAtCommit } from "../workspace/gitOps.js";
+import {
+  abandonFixAttempt,
+  commitAll,
+  createFixBranch,
+  forceCheckoutDetached,
+  isCleanAtCommit,
+  resetWorktree,
+} from "../workspace/gitOps.js";
+import { ORDER_CHECK_SEEDS } from "../hunter/classify.js";
 import { classToFilePath, DEFAULT_PSR4_MAPPINGS, type Psr4Mapping } from "./classFilePath.js";
 import type { FixerAgent } from "./FixerAgent.js";
 
@@ -39,9 +47,10 @@ export interface FixerContext {
   /**
    * Post-reset integrity check (workspace/isolation.ts ensureWorktreeIntegrity bound to this
    * worktree): returns the generated files it had to recreate. Run after every reset and before
-   * every verification.
+   * every verification. `refreshConfig` (start of an attempt, at the pinned commit) also rebuilds an
+   * outdated phpunit.nightshift.xml.
    */
-  readonly ensureWorkspaceIntegrity?: () => readonly string[];
+  readonly ensureWorkspaceIntegrity?: (options?: { readonly refreshConfig?: boolean }) => readonly string[];
   /** Repo-relative TARGET_CLONE_PATHS: kept by every per-attempt reset (never git-cleaned). */
   readonly preservedPaths?: readonly string[];
   /**
@@ -100,21 +109,40 @@ async function resolveBaseline(ctx: FixerContext, task: TaskRecord): Promise<Bas
   return { kind: "ok", knownBroken: baseline.knownBroken };
 }
 
-/** An attempt that never got to test the fix: back to the queue, attempt refunded, logged once. */
-function refundInfrastructureFailure(
+/**
+ * An attempt that never got to test the fix. It uses an attempt like any other, so a task that keeps
+ * hitting one leaves the queue for a human instead of blocking the Fixer or halting it.
+ */
+function finishInfrastructureFailure(
   ctx: FixerContext,
   task: TaskRecord,
   detail: string,
   kind: InfrastructureFailureKind | undefined,
-  eventDetail: string = detail
+  eventDetail: string = `attempt=${task.attempts}/${MAX_FIX_ATTEMPTS} reason=infrastructure_failure ${detail}`
 ): FixAttemptResult {
-  ctx.queue.returnToQueueRefundingAttempt(task.id, ctx.workerId, `infrastructure failure: ${detail}`);
-  ctx.events.write({ agent: "fixer", task: task.testId, type: "infrastructure_failure", detail: eventDetail });
-  return { outcome: "infrastructure_failure", testId: task.testId, detail, ...(kind ? { infrastructureKind: kind } : {}) };
+  const notes = `infrastructure_failure: ${detail}`;
+  const outcome = task.attempts >= MAX_FIX_ATTEMPTS ? "needs_human" : "infrastructure_failure";
+  if (outcome === "needs_human") ctx.queue.markNeedsHuman(task.id, ctx.workerId, notes);
+  else ctx.queue.returnToQueue(task.id, ctx.workerId, notes);
+  ctx.events.write({ agent: "fixer", task: task.testId, type: outcome, detail: eventDetail });
+  return { outcome, testId: task.testId, detail, ...(kind ? { infrastructureKind: kind } : {}) };
 }
 
-export function checkIntegrity(ctx: FixerContext, task: string, when: string): void {
-  const repaired = ctx.ensureWorkspaceIntegrity?.() ?? [];
+/**
+ * Every attempt starts from the pinned commit, wherever the worktree was left: on an earlier run's
+ * commit, or on the previous fix's branch (whose commits stay on that branch).
+ */
+function startFromPinnedCommit(ctx: FixerContext, task: TaskRecord): void {
+  if (!isCleanAtCommit(ctx.worktreePath, ctx.baseCommit)) {
+    resetWorktree(ctx.worktreePath, ctx.preservedPaths ?? []);
+    forceCheckoutDetached(ctx.worktreePath, ctx.baseCommit);
+    ctx.events.write({ agent: "fixer", task: task.testId, type: "worktree_moved_to_base", detail: ctx.baseCommit });
+  }
+  checkIntegrity(ctx, task.testId, "before attempt", true);
+}
+
+export function checkIntegrity(ctx: FixerContext, task: string, when: string, refreshConfig = false): void {
+  const repaired = ctx.ensureWorkspaceIntegrity?.({ refreshConfig }) ?? [];
   if (repaired.length > 0) {
     ctx.events.write({ agent: "fixer", task, type: "workspace_integrity_repaired", detail: `${when}: regenerated ${repaired.join(", ")}` });
   }
@@ -132,7 +160,7 @@ export interface FixAttemptResult {
   readonly outcome: FixOutcome;
   readonly testId?: string;
   readonly detail?: string;
-  /** Set when outcome is "infrastructure_failure": the worker counts "connectivity" toward its halt. */
+  /** Set when the tests never really ran, whether the task was requeued or is now needs_human: the worker backs off. */
   readonly infrastructureKind?: InfrastructureFailureKind;
 }
 
@@ -158,7 +186,7 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
   }
 
   ctx.events.write({ agent: "fixer", task: task.testId, type: "claimed", detail: `attempt ${task.attempts}/${MAX_FIX_ATTEMPTS}` });
-  checkIntegrity(ctx, task.testId, "before attempt");
+  startFromPinnedCommit(ctx, task);
 
   const separatorIndex = task.testId.lastIndexOf("::");
   const classname = separatorIndex === -1 ? task.testId : task.testId.slice(0, separatorIndex);
@@ -169,7 +197,7 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
 
   // Before any edit: the full suite's own known_broken tests on the pinned commit.
   const baseline = await resolveBaseline(ctx, task);
-  if (baseline.kind === "infra") return refundInfrastructureFailure(ctx, task, baseline.detail, baseline.infraKind);
+  if (baseline.kind === "infra") return finishInfrastructureFailure(ctx, task, baseline.detail, baseline.infraKind);
 
   const branch = createFixBranch(ctx.worktreePath, task.testId);
   ctx.events.write({ agent: "fixer", task: task.testId, type: "branch_created", detail: branch });
@@ -201,6 +229,8 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
     ...(ctx.verifierOptions?.fullSuiteRuns !== undefined ? { fullSuiteRuns: ctx.verifierOptions.fullSuiteRuns } : {}),
     ...(ctx.childEnv ? { env: ctx.childEnv } : {}),
     ...(baseline.knownBroken ? { knownBroken: baseline.knownBroken } : {}),
+    // The test orders that exposed an order-dependent test must be among those its fix is checked on.
+    ...(task.category === "order_dependent" ? { fullSuiteSeedBase: ORDER_CHECK_SEEDS[0] } : {}),
   });
   const verdict = await verifier.verify(task.testId, beforeSource, afterSource);
 
@@ -225,17 +255,15 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
   // The verified event has the error text; the task's notes keep it in full. No other event repeats it.
   const eventDetail = `attempt=${task.attempts}/${MAX_FIX_ATTEMPTS} ${counts}; ${errorTextIn(verified)}`;
   if (verdict.reason === "infrastructure_failure") {
-    // Not evidence about the fix: the tests never really ran. Back to the queue with the attempt
-    // refunded (never needs_human from this path); the worker counts consecutive infrastructure
-    // failures and halts the role after 5 in a row (3 for database connectivity).
-    return refundInfrastructureFailure(ctx, task, verdict.detail ?? "infrastructure failure", verdict.infrastructureKind, eventDetail);
+    return finishInfrastructureFailure(ctx, task, verdict.detail ?? "infrastructure failure", verdict.infrastructureKind, eventDetail);
   }
   const detail = verdict.reason ? `${verdict.reason}: ${verdict.detail ?? "no further detail"}` : verdict.detail;
-  return finishAttempt(ctx, task, "verification_failed", detail, eventDetail);
+  return finishAttempt(ctx, task, verdict.reason === "test_not_found" ? "test_not_found" : "verification_failed", detail, eventDetail);
 }
 
-/** Failure outcomes that still have attempts remaining go back to confirmed_flaky; exhausted ones go to needs_human. */
-type FailureKind = "no_source_file" | "verification_failed";
+/** Failure outcomes that still have attempts remaining go back to confirmed_flaky; exhausted ones, and a test that
+ *  cannot be found at all (another attempt would not find it either), go to needs_human. */
+type FailureKind = "no_source_file" | "verification_failed" | "test_not_found";
 
 function finishAttempt(
   ctx: FixerContext,
@@ -251,7 +279,7 @@ function finishAttempt(
     return { outcome: "fixed", testId: task.testId, ...(detail ? { detail } : {}) };
   }
 
-  const exhausted = task.attempts >= MAX_FIX_ATTEMPTS;
+  const exhausted = outcome === "test_not_found" || task.attempts >= MAX_FIX_ATTEMPTS;
   let reportedOutcome: FixOutcome;
   if (exhausted) {
     reportedOutcome = "needs_human";

@@ -690,6 +690,19 @@ describe("workspace isolation", () => {
     expect(contents).not.toContain("APP_KEY="); // nothing to copy forward; absence, not a blank line
   });
 
+  it("refreshConfig rebuilds a phpunit.nightshift.xml from an older phpunit.xml (regression: run-20261222-112808)", () => {
+    const [, fixer] = setupIsolatedWorkspaces(options);
+    const source = join(fixer!.appPath, "phpunit.xml");
+    const generated = join(fixer!.appPath, "phpunit.nightshift.xml");
+    writeFileSync(source, "<phpunit><testsuite name=\"Flaky\"/></phpunit>\n", "utf8"); // the pinned commit adds a suite
+
+    expect(ensureWorktreeIntegrity(fixer!.appPath, fixer!.env, options)).toEqual([]); // mid-attempt: left alone
+    expect(readFileSync(generated, "utf8")).not.toContain("Flaky");
+    expect(ensureWorktreeIntegrity(fixer!.appPath, fixer!.env, options, { refreshConfig: true })).toEqual(["phpunit.nightshift.xml"]);
+    expect(readFileSync(generated, "utf8")).toContain("Flaky");
+    expect(ensureWorktreeIntegrity(fixer!.appPath, fixer!.env, options, { refreshConfig: true })).toEqual([]);
+  });
+
   it("ensureWorktreeIntegrity regenerates exactly the generated files that went missing", () => {
     const [, fixer] = setupIsolatedWorkspaces(options);
     expect(ensureWorktreeIntegrity(fixer!.appPath, fixer!.env, options)).toEqual([]);

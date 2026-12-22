@@ -179,7 +179,7 @@ describe("regression watch", () => {
     expect(logged("regression_check_started")).toHaveLength(0);
   });
 
-  it("an infrastructure failure is not a regression: the task stays fixed and due", async () => {
+  it("an infrastructure failure is not a regression: the task stays fixed and is checked again next interval", async () => {
     respond = () => result([], "SQLSTATE[HY000] [2002] Connection refused");
     now += 30 * MINUTE;
 
@@ -188,6 +188,8 @@ describe("regression watch", () => {
     expect(step).toMatchObject({ outcome: "infrastructure_failure", infrastructureKind: "connectivity" });
     expect(queue.getByTestId(TEST_ID)?.state).toBe("fixed");
     expect(logged("regression_check_finished")).toHaveLength(0);
+    expect(queue.nextFixedDueForCheck(30 * MINUTE)).toBeNull();
+    now += 30 * MINUTE;
     expect(queue.nextFixedDueForCheck(30 * MINUTE)?.testId).toBe(TEST_ID);
   });
 

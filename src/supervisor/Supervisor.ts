@@ -2,7 +2,9 @@ import type { EventLog } from "../events/EventLog.js";
 import { redactSecrets } from "../testrunner/spawnWithTimeout.js";
 import { isPastDeadline, markRunStopped, recordActiveTime, type RunRecord } from "./RunStore.js";
 import type { SpendLedger } from "./spendLedger.js";
-import { WORKER_HALTED_EXIT_CODE } from "./workerHalt.js";
+import { join } from "node:path";
+import { readEventLines } from "../events/readEvents.js";
+import { parseHaltDetail, WORKER_HALTED_EXIT_CODE } from "./workerHalt.js";
 
 export type WorkerRole = "hunter" | "fixer";
 
@@ -115,6 +117,7 @@ export class Supervisor {
   private pollTimer: unknown = null;
   private stopReason: StopReason | null = null;
   private failureDetail: string | null = null;
+  private lastError: string | null = null;
   private readonly clock: () => number;
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
   private readonly clearTimer: (handle: unknown) => void;
@@ -151,10 +154,23 @@ export class Supervisor {
     return this.failureDetail;
   }
 
+  /** The error text behind the failure (redacted), or null if the run did not fail or left none. */
+  getLastError(): string | null {
+    return this.lastError;
+  }
+
+  /** Why a role halted itself, from its own worker_halted event (written before it exits, so never missed). */
+  private readHalt(role: WorkerRole): { readonly reason: string; readonly lastError: string | null } {
+    const events = readEventLines(join(this.options.runsRoot, this.options.runId, "events.jsonl"));
+    const halted = events.findLast((event) => event.type === "worker_halted" && event.agent === role);
+    return halted ? parseHaltDetail(halted.detail) : { reason: `halted permanently (exit ${WORKER_HALTED_EXIT_CODE})`, lastError: null };
+  }
+
   /** Logs run_failed with the reason, then stops every remaining worker. */
-  private failRun(reason: StopReason, detail: string): void {
+  private failRun(reason: StopReason, detail: string, lastError: string | null): void {
     if (this.stopping) return;
     this.failureDetail = detail;
+    this.lastError = lastError;
     this.options.events.write({ agent: "supervisor", task: null, type: "run_failed", detail: `reason=${reason} ${detail}` });
     this.stop(reason);
   }
@@ -203,8 +219,11 @@ export class Supervisor {
         type: "worker_exited",
         detail: `role=${role} code=${code ?? "null"} signal=${signal ?? "null"} clean=${clean}`,
       });
+      const halt = code === WORKER_HALTED_EXIT_CODE ? this.readHalt(role) : null;
+      const stderrMessage = lastErrorMessage(stderrTail, this.options.redactEnv ?? process.env);
       if (!clean) {
-        const message = lastErrorMessage(stderrTail, this.options.redactEnv ?? process.env);
+        // A halted worker's stderr holds only unrelated output (git's "HEAD is now at ...").
+        const message = halt ? `${halt.reason}; see the worker_halted event` : stderrMessage;
         this.options.events.write({
           agent: "supervisor",
           task: null,
@@ -213,7 +232,7 @@ export class Supervisor {
         });
       }
 
-      if (code === WORKER_HALTED_EXIT_CODE) {
+      if (halt) {
         // The worker itself already logged why (a "worker_halted" event, in its own agent's log
         // lines): it gave up deliberately and must never be restarted, unlike an ordinary crash.
         // A run with one role permanently gone is not a degraded run but a failed one: carrying on
@@ -225,7 +244,7 @@ export class Supervisor {
           type: "worker_not_restarted",
           detail: `role=${role} halted deliberately; will not be restarted`,
         });
-        this.failRun("worker_halted", `role=${role} halted permanently (exit ${WORKER_HALTED_EXIT_CODE}); see its worker_halted event`);
+        this.failRun("worker_halted", `role=${role} ${halt.reason}`, halt.lastError);
         return;
       }
 
@@ -248,7 +267,7 @@ export class Supervisor {
           type: "worker_exhausted",
           detail: `role=${role} crashed ${state.crashTimes.length} times in ${windowMin} min (max ${maxCrashes}); not restarted`,
         });
-        this.failRun("worker_exhausted", `role=${role} crashed ${state.crashTimes.length} times in ${windowMin} min (max ${maxCrashes})`);
+        this.failRun("worker_exhausted", `role=${role} crashed ${state.crashTimes.length} times in ${windowMin} min (max ${maxCrashes})`, stderrMessage);
         return;
       }
 

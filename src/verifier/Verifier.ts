@@ -2,6 +2,7 @@ import type { CheatPatterns, TestRunner } from "../adapters/types.js";
 import {
   infrastructureEvidence,
   infrastructureFailureKind,
+  isTestNotFound,
   type InfrastructureFailureKind,
 } from "../testrunner/infrastructureFailure.js";
 import { testId as buildTestId } from "../testrunner/junit.js";
@@ -124,7 +125,7 @@ export class Verifier {
         ...(this.options.env ? { env: this.options.env } : {}),
       });
       const isolatedInfraKind = infrastructureFailureKind(result);
-      if (isolatedInfraKind) {
+      if (isolatedInfraKind && !isTestNotFound(result)) {
         return infrastructureResult(
           result,
           `isolated run ${i + 1}/${isolatedTarget}`,
