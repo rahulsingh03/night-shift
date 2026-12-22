@@ -44,7 +44,7 @@ describe("QueueStore.recordHypothesis keeps the code-measured rate", () => {
   });
 
   it("never lets a model-written rate replace the measured one, in the notes or the flake_rate column", () => {
-    const recorded = store.recordHypothesis("C::t", { category: "race", notes: "flake rate 90%: two writers race on the stock key" });
+    const recorded = store.recordHypothesis("C::t", { category: "race", notes: "flake rate 90%: two writers race on the stock key" }).task;
 
     expect(recorded.flakeRate).toBe(0.4);
     const [measured, hypothesis] = (recorded.notes ?? "").split("\n");
@@ -55,7 +55,7 @@ describe("QueueStore.recordHypothesis keeps the code-measured rate", () => {
 
   it("keeps exactly one measured line when the incoming notes echo the old ones (a model copying the task notes)", () => {
     const echoed = store.getByTestId("C::t")!.notes ?? "";
-    const recorded = store.recordHypothesis("C::t", { category: "race", notes: `${echoed}\nrace on stock` });
+    const recorded = store.recordHypothesis("C::t", { category: "race", notes: `${echoed}\nrace on stock` }).task;
     const lines = (recorded.notes ?? "").split("\n");
     expect(lines.filter((line) => line.startsWith("[measured]"))).toHaveLength(1);
     expect(lines[0]).toContain("flakeRate=0.4");

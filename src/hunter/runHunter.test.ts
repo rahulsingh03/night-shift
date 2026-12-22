@@ -117,7 +117,7 @@ describe("hypothesizeForConfirmed", () => {
   it("skips a testId whose tally or task has vanished, without throwing", async () => {
     await expect(
       hypothesizeForConfirmed(["C::does-not-exist"], queue, tallies, new FakeHunterAgent(), events)
-    ).resolves.toBeUndefined();
+    ).resolves.toEqual({ succeeded: 0, errors: 0 });
   });
 });
 

@@ -27,8 +27,11 @@ export function createRecordHypothesisTool(store: QueueStore) {
       if (!isFlakeCategory(category)) {
         throw new Error(`category must be one of ${CATEGORIES.join(", ")}; got "${category}".`);
       }
-      const task = store.recordHypothesis(testId, { category, notes });
-      return { testId: task.testId, category: task.category, notes: task.notes };
+      const result = store.recordHypothesis(testId, { category, notes });
+      if (!result.recorded) {
+        return { testId, skipped: true, state: result.state, reason: "the task moved on; nothing was recorded" };
+      }
+      return { testId: result.task.testId, category: result.task.category, notes: result.task.notes };
     },
   });
 }

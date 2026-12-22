@@ -44,21 +44,44 @@ describe("QueueStore", () => {
 
   it("records a hypothesis onto an already-confirmed test without changing its state", () => {
     store.registerCandidate("t1");
-    store.confirmFlaky("t1", { flakeRate: 0.2, category: "unknown", notes: "pending hypothesis" });
+    store.confirmFlaky("t1", { flakeRate: 0.2, category: "unknown", notes: "awaiting hypothesis" });
 
     const updated = store.recordHypothesis("t1", { category: "race", notes: "two writers race on a shared counter" });
-    expect(updated.state).toBe("confirmed_flaky");
-    expect(updated.category).toBe("race");
-    expect(updated.notes).toBe("two writers race on a shared counter");
+    expect(updated.recorded).toBe(true);
+    expect(updated.task.state).toBe("confirmed_flaky");
+    expect(updated.task.category).toBe("race");
+    expect(updated.task.notes).toBe("[hypothesis] two writers race on a shared counter");
 
-    // callable again, e.g. the agent revises its hypothesis
+    // callable again, e.g. the agent revises its hypothesis: append-only, the first one is kept
     const revised = store.recordHypothesis("t1", { category: "time", notes: "actually it's a clock issue" });
-    expect(revised.category).toBe("time");
+    expect(revised.task.category).toBe("time");
+    expect(revised.task.notes).toBe("[hypothesis] two writers race on a shared counter\n[hypothesis] actually it's a clock issue");
   });
 
-  it("refuses to record a hypothesis for a test that isn't confirmed_flaky", () => {
+  it("appends a hypothesis to a task the Fixer already claimed, leaving its state, claim and lease alone", () => {
     store.registerCandidate("t1");
-    expect(() => store.recordHypothesis("t1", { category: "race", notes: "n" })).toThrow(QueueStoreError);
+    store.confirmFlaky("t1", { flakeRate: 0.2, category: "unknown", notes: "awaiting hypothesis" });
+    const claimed = store.claimForFixing("fixer-1", 60_000)!;
+
+    const result = store.recordHypothesis("t1", { category: "race", notes: "two writers race" });
+
+    expect(result.recorded).toBe(true);
+    expect(result.state).toBe("fixing");
+    expect(result.task.state).toBe("fixing");
+    expect(result.task.claimedBy).toBe("fixer-1");
+    expect(result.task.leaseExpiresAt).toBe(claimed.leaseExpiresAt);
+    expect(result.task.attempts).toBe(claimed.attempts);
+    expect(result.task.category).toBe("race"); // filled in because it was still unknown
+    expect(result.task.notes).toBe("[hypothesis] two writers race");
+  });
+
+  it("skips (never throws) a hypothesis for a task in any other state, and still throws for an unknown test", () => {
+    store.registerCandidate("t1");
+    const result = store.recordHypothesis("t1", { category: "race", notes: "n" });
+    expect(result.recorded).toBe(false);
+    expect(result.state).toBe("candidate");
+    expect(store.getByTestId("t1")?.notes ?? null).toBeNull();
+    expect(() => store.recordHypothesis("nope", { category: "race", notes: "n" })).toThrow(QueueStoreError);
   });
 
   it("refuses to confirm a test that is not a candidate", () => {

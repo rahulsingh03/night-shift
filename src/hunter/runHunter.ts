@@ -161,33 +161,67 @@ export function applyObservations(
   return outcomes;
 }
 
-/** Runs the Hunter agent's hypothesis step for each newly confirmed test, then clears its tally. */
+/** How a hypothesis step's per-task post-processing went, for the hunt loop's error streak. */
+export interface PostProcessingOutcome {
+  /** Tasks whose post-processing finished (recorded, or skipped because the task moved on). */
+  readonly succeeded: number;
+  /** Tasks whose post-processing threw; each was logged as `cycle_error` and skipped. */
+  readonly errors: number;
+}
+
+/**
+ * Runs the Hunter agent's hypothesis step for each newly confirmed test, then clears its tally.
+ * The hypothesis is optional context: the Fixer may already have claimed the task, in which case
+ * it is appended to the notes (fixing) or skipped with `hypothesis_skipped` (any later state).
+ * An unexpected error for one task is logged as `cycle_error` and the next task still runs; it
+ * never escapes to kill the worker (the hunt loop counts the errors toward its halt).
+ */
 export async function hypothesizeForConfirmed(
   confirmedTestIds: readonly string[],
   queue: QueueStore,
   tallies: HunterTallyStore,
   agent: HunterAgent,
   events: EventLog
-): Promise<void> {
+): Promise<PostProcessingOutcome> {
+  let succeeded = 0;
+  let errors = 0;
   for (const testIdValue of confirmedTestIds) {
-    const tally = tallies.get(testIdValue);
-    const task = queue.getByTestId(testIdValue);
-    if (!tally || !task) continue;
-    const hypothesis = await agent.hypothesize({
-      testId: testIdValue,
-      flakeRate: task.flakeRate ?? 0,
-      failureMessages: tally.messages,
-    });
-    // Always through recordHypothesis: it strips any model-written rate and keeps the measured line.
-    const recorded = queue.recordHypothesis(testIdValue, hypothesis);
-    tallies.delete(testIdValue);
-    events.write({
-      agent: "hunter",
-      task: testIdValue,
-      type: "confirmed_flaky",
-      detail: `flakeRate=${recorded.flakeRate ?? "unmeasured"} category=${recorded.category ?? "unknown"} notes=${recorded.notes ?? ""}`,
-    });
+    try {
+      const tally = tallies.get(testIdValue);
+      const task = queue.getByTestId(testIdValue);
+      if (!tally || !task) continue;
+      const hypothesis = await agent.hypothesize({
+        testId: testIdValue,
+        flakeRate: task.flakeRate ?? 0,
+        failureMessages: tally.messages,
+      });
+      // Always through recordHypothesis: it strips any model-written rate and keeps the measured line.
+      const result = queue.recordHypothesis(testIdValue, hypothesis);
+      tallies.delete(testIdValue);
+      if (result.recorded) {
+        const recorded = result.task;
+        events.write({
+          agent: "hunter",
+          task: testIdValue,
+          type: "confirmed_flaky",
+          detail: `state=${result.state} flakeRate=${recorded.flakeRate ?? "unmeasured"} category=${recorded.category ?? "unknown"} notes=${recorded.notes ?? ""}`,
+        });
+      } else {
+        events.write({
+          agent: "hunter",
+          task: testIdValue,
+          type: "hypothesis_skipped",
+          detail: `state=${result.state}: the task moved on before its hypothesis was recorded`,
+        });
+      }
+      succeeded += 1;
+    } catch (error) {
+      errors += 1;
+      const message = error instanceof Error ? error.message : String(error);
+      events.write({ agent: "hunter", task: testIdValue, type: "cycle_error", detail: `stage=hypothesis ${message}` });
+    }
   }
+  return { succeeded, errors };
 }
 
 /** Runs the full suite once with the given random seed, applies observations, and hypothesizes. */

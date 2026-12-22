@@ -2,7 +2,7 @@ import { agent, runAgent, type ModelProvider } from "@future-agi/omega-core";
 import { createReadFileTool, createWriteFileTool } from "../tools/fsTools.js";
 import { createGetTaskTool } from "../tools/fixerQueueTools.js";
 import { createRunTestsTool } from "../tools/testTools.js";
-import type { QueueStore } from "../queue/QueueStore.js";
+import { HYPOTHESIS_PREFIX, type QueueStore } from "../queue/QueueStore.js";
 import type { SpendLedger } from "../supervisor/spendLedger.js";
 import { withPerTaskTokenBudget } from "../supervisor/tokenBudget.js";
 
@@ -11,6 +11,13 @@ export interface FixInput {
   readonly category: string;
   readonly notes: string;
   readonly flakeRate: number;
+}
+
+const NO_HYPOTHESIS_NOTE = "\n(no hypothesis yet: diagnose from the test and code yourself)";
+
+/** True once the Hunter's hypothesis reached the notes; a Fixer never waits for one. */
+export function hasHypothesis(notes: string): boolean {
+  return notes.split("\n").some((line) => line.trimStart().startsWith(HYPOTHESIS_PREFIX));
 }
 
 /** A Fixer agent's job: edit the worktree until it believes the test is fixed, then stop. */
@@ -81,7 +88,8 @@ export class RealFixerAgent implements FixerAgent {
     const prompt = [
       `testId: ${input.testId}`,
       `hunter's category: ${input.category}`,
-      `hunter's notes: ${input.notes}`,
+      // The Hunter's hypothesis is optional context: the Fixer may claim a task before it is recorded.
+      `hunter's notes: ${hasHypothesis(input.notes) ? input.notes : input.notes + NO_HYPOTHESIS_NOTE}`,
       `observed flake rate: ${input.flakeRate}`,
     ].join("\n");
 

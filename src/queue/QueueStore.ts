@@ -3,6 +3,19 @@ import { createRequire } from "node:module";
 import { dirname } from "node:path";
 import type { DatabaseSync as DatabaseSyncType, StatementSync } from "node:sqlite";
 import { MEASURED_PREFIX, stripModelRates } from "../hunter/flakeMeasurement.js";
+
+/** Placeholder notes line written at confirmation, replaced by the first hypothesis. */
+export const AWAITING_HYPOTHESIS = "awaiting hypothesis";
+/** Marks a model-written hypothesis line in a task's notes. */
+export const HYPOTHESIS_PREFIX = "[hypothesis]";
+
+/** recordHypothesis's outcome: recorded only while the task is confirmed_flaky or fixing. */
+export interface HypothesisResult {
+  readonly recorded: boolean;
+  /** The task's state when the hypothesis arrived. */
+  readonly state: TaskState;
+  readonly task: TaskRecord;
+}
 import type { FlakeCategory, TaskRecord, TaskState } from "./types.js";
 
 // Loaded through createRequire, not a static `import`, because Vite's builtin-module handling
@@ -185,36 +198,42 @@ export class QueueStore {
   }
 
   /**
-   * Updates category/notes on an already-confirmed test, without changing its state. This is what
-   * the Hunter agent's LLM step writes through its queue_recordHypothesis tool, once plain code has
-   * already confirmed the test flaky with a provisional category; it may be called more than once
-   * if the agent revises its hypothesis mid-run.
+   * Appends the Hunter's hypothesis to a confirmed test's notes. This is what the Hunter agent's LLM
+   * step writes through its queue_recordHypothesis tool, once plain code has already confirmed the
+   * test flaky. The hypothesis is optional context: the Fixer may claim the task first (a race,
+   * not a bug), so this never throws because the task moved on.
    *
-   * The notes are the model's text, so: any rate or percentage in it is stripped, and the existing
-   * code-written `[measured]` line (the only source of a flake rate) is kept at the top, whatever
-   * the incoming notes contain.
+   * - confirmed_flaky: appends the note and sets the category.
+   * - fixing: appends the note only; the state, the claim and the lease are untouched (the category
+   *   is filled in only while it is still unknown).
+   * - any other state: nothing is written; the caller logs `hypothesis_skipped` with the state.
+   *
+   * Append-only: earlier notes (the code-written `[measured]` line first, the only source of a
+   * flake rate) are kept; the `awaiting hypothesis` placeholder is dropped; incoming lines already
+   * present (a model echoing the task notes) or claiming to be measured are not repeated; any rate
+   * or percentage in the model's text is stripped. Throws only for an unknown test_id.
    */
-  recordHypothesis(testId: string, details: { category: FlakeCategory; notes: string }): TaskRecord {
+  recordHypothesis(testId: string, details: { category: FlakeCategory; notes: string }): HypothesisResult {
     return this.inTransaction(() => {
       const row = this.getByTestId(testId);
       if (!row) throw new QueueStoreError(`Unknown test_id: ${testId}`);
-      if (row.state !== "confirmed_flaky") {
-        throw new QueueStoreError(
-          `Cannot record a hypothesis for ${testId}: it is ${row.state}, not confirmed_flaky.`
-        );
+      if (row.state !== "confirmed_flaky" && row.state !== "fixing") {
+        return { recorded: false, state: row.state, task: row };
       }
       const isMeasured = (line: string): boolean => line.trimStart().startsWith(MEASURED_PREFIX);
-      const measured = (row.notes ?? "").split("\n").filter(isMeasured);
+      const existing = (row.notes ?? "").split("\n").filter((line) => line.trim() !== AWAITING_HYPOTHESIS && line.trim() !== "");
+      const seen = new Set(existing.map((line) => line.trim()));
       const hypothesis = stripModelRates(
         details.notes
           .split("\n")
-          .filter((line) => !isMeasured(line))
+          .filter((line) => !isMeasured(line) && line.trim() !== AWAITING_HYPOTHESIS && !seen.has(line.trim()))
           .join("\n")
           .trim()
       );
-      const notes = [...measured, ...(hypothesis ? [hypothesis] : [])].join("\n");
-      this.applyUpdate(row.id, "confirmed_flaky", { category: details.category, notes });
-      return this.mustGetById(row.id);
+      const notes = [...existing, ...(hypothesis ? [`${HYPOTHESIS_PREFIX} ${hypothesis}`] : [])].join("\n");
+      const setCategory = row.state === "confirmed_flaky" || row.category === null || row.category === "unknown";
+      this.applyUpdate(row.id, row.state, setCategory ? { category: details.category, notes } : { notes });
+      return { recorded: true, state: row.state, task: this.mustGetById(row.id) };
     });
   }
 

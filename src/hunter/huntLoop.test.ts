@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { EventLog, type NightShiftEvent } from "../events/EventLog.js";
 import { QueueStore } from "../queue/QueueStore.js";
 import { PestRunner } from "../testrunner/PestRunner.js";
-import { FakeHunterAgent } from "./HunterAgent.js";
+import { FakeHunterAgent, type HunterAgent } from "./HunterAgent.js";
 import { HunterTallyStore } from "./HunterTallyStore.js";
 import { runHuntCycle, runHuntLoop } from "./huntLoop.js";
 import type { HunterContext } from "./runHunter.js";
@@ -225,6 +225,72 @@ describe("runHuntCycle / runHuntLoop", () => {
       expect(resetIdx).toBeLessThan(firstConfirmation);
     });
 
+    it("race: the Fixer claims between confirmation and hypothesis; the note is appended and the Hunter keeps running", async () => {
+      let fixerClaimed = false;
+      const racingAgent: HunterAgent = {
+        hypothesize: async (input) => {
+          // the Fixer worker wins the claim while the Hunter's model is still thinking; it starts
+          // without any hypothesis (only the measured line and the placeholder are in the notes)
+          const claimed = queue.claimForFixing("fixer-1", 60_000);
+          fixerClaimed = claimed?.testId === input.testId && !claimed.notes?.includes("[hypothesis]");
+          return { category: "race", notes: "two writers race on the stock key" };
+        },
+      };
+      let calls = 0;
+      const next = await runHuntLoop({ ...confirmingContext(["fail", "pass", "fail", "pass", "fail", "pass"]), agent: racingAgent }, 1000, () => (calls += 1) > 4, 0, 0, {
+        minCycleIntervalMs: 0,
+        sleep: () => Promise.resolve(),
+      });
+
+      expect(next).toBe(4); // the worker survived the race and ran every cycle
+      expect(fixerClaimed).toBe(true);
+      const task = queue.getByTestId("FooTest::c")!;
+      expect(task.state).toBe("fixing");
+      expect(task.claimedBy).toBe("fixer-1"); // the claim and lease are untouched
+      const notes = (task.notes ?? "").split("\n");
+      expect(notes[0]).toMatch(/^\[measured\] flakeRate=0\.5/);
+      expect(notes).toContain("[hypothesis] two writers race on the stock key");
+      expect(notes).not.toContain("awaiting hypothesis");
+      const events = readEvents(eventsPath);
+      expect(events.find((e) => e.type === "confirmed_flaky")?.detail).toContain("state=fixing");
+      expect(events.some((e) => e.type === "cycle_error" || e.type === "worker_halted")).toBe(false);
+      expect(events.filter((e) => e.type === "cycle_finished")).toHaveLength(4);
+    });
+
+    it("race: a task already past fixing gets hypothesis_skipped with its state, never an error", async () => {
+      const lateAgent: HunterAgent = {
+        hypothesize: async (input) => {
+          const claimed = queue.claimForFixing("fixer-1", 60_000)!;
+          queue.markNeedsHuman(claimed.id, "fixer-1", "attempt cap reached");
+          return { category: "race", notes: `late hypothesis for ${input.testId}` };
+        },
+      };
+      await twoCycles({ ...confirmingContext(["fail", "pass", "fail", "pass", "fail", "pass"]), agent: lateAgent });
+
+      const task = queue.getByTestId("FooTest::c")!;
+      expect(task.state).toBe("needs_human");
+      expect(task.notes).not.toContain("late hypothesis");
+      const skipped = readEvents(eventsPath).find((e) => e.type === "hypothesis_skipped");
+      expect(skipped?.task).toBe("FooTest::c");
+      expect(skipped?.detail).toContain("state=needs_human");
+    });
+
+    it("an unexpected post-processing error is logged as cycle_error and the loop continues; 5 in a row halt it", async () => {
+      const brokenAgent: HunterAgent = { hypothesize: () => Promise.reject(new Error("state machine exploded")) };
+      // every cycle suspects and confirms FooTest::c again only once, so make each cycle throw directly too
+      let calls = 0;
+      const next = await runHuntLoop({ ...confirmingContext(["fail", "pass", "fail", "pass", "fail", "pass"]), agent: brokenAgent }, 1000, () => (calls += 1) > 3, 0, 0, {
+        minCycleIntervalMs: 0,
+        sleep: () => Promise.resolve(),
+      });
+      expect(next).toBe(3);
+      const errors = readEvents(eventsPath).filter((e) => e.type === "cycle_error");
+      expect(errors).toHaveLength(1);
+      expect(errors[0]!.task).toBe("FooTest::c");
+      expect(errors[0]!.detail).toContain("state machine exploded");
+      expect(readEvents(eventsPath).some((e) => e.type === "worker_halted")).toBe(false);
+    });
+
     it("marks unstable_environment (not flaky) when the failures disappear after the reset", async () => {
       // rounds 1-2: fail, pass -> suspected; after the reset it always passes
       await twoCycles(confirmingContext(["fail", "pass", "pass"]));
@@ -253,6 +319,37 @@ describe("runHuntCycle / runHuntLoop", () => {
       expect(infra?.detail).toContain("migrate:fresh exited 1");
     });
   });
+
+  it("a cycle that throws an unexpected (non-infrastructure) error never kills the worker until 5 in a row", async () => {
+    const queueError = new Error("Cannot move FooTest::x from fixing to broken");
+    let throwsLeft = 4;
+    const flakyQueue = new Proxy(queue, {
+      get(target, prop, receiver) {
+        if (prop === "getByTestId" && throwsLeft > 0) {
+          return () => {
+            throwsLeft -= 1;
+            throw queueError;
+          };
+        }
+        const value = Reflect.get(target, prop, receiver) as unknown;
+        return typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+    process.env.NIGHTSHIFT_TEST_JUNIT = `<testsuite>${caseXml("x", "FooTest", false)}</testsuite>`;
+    let calls = 0;
+    const next = await runHuntLoop({ ...ctx, queue: flakyQueue, minRounds: 100 }, 2000, () => (calls += 1) > 6, 0, 0, {
+      minCycleIntervalMs: 0,
+      sleep: () => Promise.resolve(),
+    });
+    expect(next).toBe(6); // 4 errors, then a real cycle resets the streak, and it keeps going
+    expect(readEvents(eventsPath).filter((e) => e.type === "cycle_error")).toHaveLength(4);
+
+    throwsLeft = Number.POSITIVE_INFINITY;
+    await expect(
+      runHuntLoop({ ...ctx, queue: flakyQueue, minRounds: 100 }, 2000, () => false, 0, 0, { minCycleIntervalMs: 0, sleep: () => Promise.resolve() })
+    ).rejects.toThrow(/halted after 5 consecutive cycle errors/);
+    expect(readEvents(eventsPath).some((e) => e.type === "worker_halted")).toBe(true);
+  }, 30_000);
 
   it("runHuntLoop runs cycles until shouldStop() says to, and returns the next cycle number", async () => {
     // High minRounds so this test's own ignore/flaky classification never fires mid-run and

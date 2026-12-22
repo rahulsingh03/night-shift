@@ -5,6 +5,7 @@ import {
   filterForTestId,
   hypothesizeForConfirmed,
   InfrastructureFailureError,
+  type PostProcessingOutcome,
   runFullSuiteRound,
   runIsolatedRerun,
   selectIsolatedRerunCandidates,
@@ -30,7 +31,7 @@ const DEFAULT_CONFIRMATIONS_PER_CYCLE = 2;
  * isolate-rerun still did real work (the full-suite round), and the caller loops this forever
  * with a new seed each time — there is no sleep anywhere in this function.
  */
-export async function runHuntCycle(ctx: HunterContext, options: HuntCycleOptions): Promise<void> {
+export async function runHuntCycle(ctx: HunterContext, options: HuntCycleOptions): Promise<PostProcessingOutcome> {
   const seed = options.baseSeed + options.cycleNumber;
   ctx.events.write({ agent: "hunter", task: null, type: "cycle_started", detail: `cycle=${options.cycleNumber} seed=${seed}` });
 
@@ -48,9 +49,10 @@ export async function runHuntCycle(ctx: HunterContext, options: HuntCycleOptions
   for (const testId of suspects) {
     if ((await confirmSuspectedFlaky(ctx, testId)) === "flaky") confirmed.push(testId);
   }
-  await hypothesizeForConfirmed(confirmed, ctx.queue, ctx.tallies, ctx.agent, ctx.events);
+  const postProcessing = await hypothesizeForConfirmed(confirmed, ctx.queue, ctx.tallies, ctx.agent, ctx.events);
 
   ctx.events.write({ agent: "hunter", task: null, type: "cycle_finished", detail: `cycle=${options.cycleNumber} isolatedReruns=${candidates.length}` });
+  return postProcessing;
 }
 
 export interface HuntLoopOptions {
@@ -61,6 +63,8 @@ export interface HuntLoopOptions {
   readonly maxConsecutiveInfraFailures?: number;
   /** Consecutive database/driver connectivity failures (Access denied, Connection refused, could not find driver) before the worker halts. */
   readonly maxConsecutiveConnectivityFailures?: number;
+  /** Consecutive unexpected errors (a cycle or a task's post-processing threw) before the worker halts. */
+  readonly maxConsecutiveCycleErrors?: number;
   readonly baseBackoffMs?: number;
   readonly maxBackoffMs?: number;
   /** Injectable for tests, so backoff/the minimum interval can be asserted without real delay. */
@@ -71,6 +75,7 @@ export interface HuntLoopOptions {
 const DEFAULT_MIN_CYCLE_INTERVAL_MS = 1_000;
 const DEFAULT_MAX_CONSECUTIVE_INFRA_FAILURES = 5;
 export const DEFAULT_MAX_CONSECUTIVE_CONNECTIVITY_FAILURES = 3;
+export const DEFAULT_MAX_CONSECUTIVE_CYCLE_ERRORS = 5;
 const DEFAULT_BASE_BACKOFF_MS = 1_000;
 const DEFAULT_MAX_BACKOFF_MS = 30_000;
 
@@ -90,6 +95,10 @@ function defaultSleep(ms: number): Promise<void> {
  * event, then a thrown WorkerHaltedError) rather than hot-looping forever on a broken test runner.
  * A single real pass between failures resets the counter. Every cycle, successful or not, is also
  * floored at `minCycleIntervalMs` apart, so even a runner that fails near-instantly cannot spin.
+ *
+ * Any other error (a queue state-machine error, a bug in post-processing) never kills the worker:
+ * it is logged as `cycle_error` and the loop continues. Only `maxConsecutiveCycleErrors` (5) in a
+ * row, with no successful cycle or task post-processing in between, halt the worker.
  */
 export async function runHuntLoop(
   ctx: HunterContext,
@@ -111,14 +120,36 @@ export async function runHuntLoop(
   let cycleNumber = startCycleNumber;
   let consecutiveInfraFailures = 0;
   let consecutiveConnectivityFailures = 0;
+  let consecutiveCycleErrors = 0;
+  const maxConsecutiveCycleErrors = options.maxConsecutiveCycleErrors ?? DEFAULT_MAX_CONSECUTIVE_CYCLE_ERRORS;
+  const countCycleErrors = (count: number, cause: string): void => {
+    consecutiveCycleErrors += count;
+    if (consecutiveCycleErrors >= maxConsecutiveCycleErrors) {
+      const reason = `halted after ${consecutiveCycleErrors} consecutive cycle errors: ${cause}`;
+      ctx.events.write({ agent: "hunter", task: null, type: "worker_halted", detail: reason });
+      throw new WorkerHaltedError(reason);
+    }
+  };
   while (!shouldStop()) {
     const cycleStartedAt = clock();
     try {
-      await runHuntCycle(ctx, { baseSeed, cycleNumber, ...(isolatedRerunsPerCycle !== undefined ? { isolatedRerunsPerCycle } : {}) });
+      const post = await runHuntCycle(ctx, { baseSeed, cycleNumber, ...(isolatedRerunsPerCycle !== undefined ? { isolatedRerunsPerCycle } : {}) });
       consecutiveInfraFailures = 0;
       consecutiveConnectivityFailures = 0;
+      if (post.errors > 0 && post.succeeded === 0) countCycleErrors(post.errors, "task post-processing failed (see cycle_error events)");
+      else consecutiveCycleErrors = 0;
     } catch (error) {
-      if (!(error instanceof InfrastructureFailureError)) throw error; // a real bug: never swallowed
+      if (error instanceof WorkerHaltedError) throw error;
+      if (!(error instanceof InfrastructureFailureError)) {
+        // Unexpected (e.g. a queue state-machine error): logged and survived, never fatal on its own.
+        const message = error instanceof Error ? error.message : String(error);
+        ctx.events.write({ agent: "hunter", task: null, type: "cycle_error", detail: `cycle=${cycleNumber} ${message}` });
+        countCycleErrors(1, message);
+        cycleNumber += 1;
+        const elapsed = clock() - cycleStartedAt;
+        if (elapsed < minCycleIntervalMs) await sleep(minCycleIntervalMs - elapsed);
+        continue;
+      }
       consecutiveInfraFailures += 1;
       consecutiveConnectivityFailures = error.kind === "connectivity" ? consecutiveConnectivityFailures + 1 : 0;
       if (consecutiveConnectivityFailures >= maxConsecutiveConnectivityFailures) {

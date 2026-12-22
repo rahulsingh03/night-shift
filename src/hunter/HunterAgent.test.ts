@@ -101,7 +101,7 @@ describe("RealHunterAgent", () => {
 
       expect(hypothesis).toEqual({
         category: "race",
-        notes: "two writers race on a shared counter, per the stack trace",
+        notes: "pending\n[hypothesis] two writers race on a shared counter, per the stack trace",
       });
       expect(store.getByTestId("Tests\\FooTest::it_is_flaky")?.category).toBe("race");
       // the scripted model actually saw the tool in its request, proving the wiring is real

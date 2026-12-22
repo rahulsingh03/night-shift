@@ -30,7 +30,8 @@ describe("createRecordHypothesisTool", () => {
       notes: "two writers race on shared state",
     });
 
-    expect(result).toEqual({ testId: "t1", category: "race", notes: "two writers race on shared state" });
+    // append-only: the hypothesis line follows the existing notes
+    expect(result).toEqual({ testId: "t1", category: "race", notes: "pending\n[hypothesis] two writers race on shared state" });
     expect(store.getByTestId("t1")?.category).toBe("race");
   });
 
