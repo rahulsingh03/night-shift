@@ -5,6 +5,8 @@ export interface SpawnResult {
   readonly exitCode: number;
   readonly timedOut: boolean;
   readonly output: string;
+  /** Stdout only (redacted like the others): PHPUnit/Pest print configuration errors here, not to stderr. */
+  readonly stdout: string;
   /** Stderr only, not combined with stdout (unlike `output`), for diagnostics that must not be polluted by stdout noise. */
   readonly stderr: string;
 }
@@ -50,10 +52,11 @@ export function spawnWithTimeout(command: string, args: readonly string[], optio
   const relativeBinary = !options.shell && command.includes("/") && !isAbsolute(command);
   if (!isAbsolute(options.cwd) || relativeBinary) {
     const message = `\n[spawn refused] relative path: cwd="${options.cwd}" command="${command}"; both must be absolute`;
-    return Promise.resolve({ exitCode: -1, timedOut: false, output: message, stderr: message });
+    return Promise.resolve({ exitCode: -1, timedOut: false, output: message, stdout: "", stderr: message });
   }
   return new Promise((resolve) => {
     let output = "";
+    let stdout = "";
     let stderr = "";
     let timedOut = false;
     let settled = false;
@@ -73,23 +76,31 @@ export function spawnWithTimeout(command: string, args: readonly string[], optio
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve({ ...result, output: redactSecrets(result.output, options.env), stderr: redactSecrets(result.stderr, options.env) });
+      resolve({
+        ...result,
+        output: redactSecrets(result.output, options.env),
+        stdout: redactSecrets(result.stdout, options.env),
+        stderr: redactSecrets(result.stderr, options.env),
+      });
     };
 
     child.stdout?.on("data", (chunk: Buffer) => {
-      output += chunk.toString("utf8");
+      const text = chunk.toString("utf8");
+      output += text;
+      stdout += text;
     });
     child.stderr?.on("data", (chunk: Buffer) => {
       const text = chunk.toString("utf8");
       output += text;
       stderr += text;
     });
-    child.on("close", (code) => settle({ exitCode: code ?? -1, timedOut, output, stderr }));
+    child.on("close", (code) => settle({ exitCode: code ?? -1, timedOut, output, stdout, stderr }));
     child.on("error", (error) =>
       settle({
         exitCode: -1,
         timedOut,
         output: `${output}\n[spawn error] ${error.message}`,
+        stdout,
         stderr: `${stderr}\n[spawn error] ${error.message}`,
       })
     );

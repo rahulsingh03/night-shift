@@ -1,5 +1,9 @@
 import type { CheatPatterns, TestRunner } from "../adapters/types.js";
-import { infrastructureFailureKind, type InfrastructureFailureKind } from "../testrunner/infrastructureFailure.js";
+import {
+  infrastructureEvidence,
+  infrastructureFailureKind,
+  type InfrastructureFailureKind,
+} from "../testrunner/infrastructureFailure.js";
 import { testId as buildTestId } from "../testrunner/junit.js";
 import type { TestRunResult } from "../testrunner/types.js";
 import type { DiffGuardRejection } from "./diffGuard.js";
@@ -44,13 +48,14 @@ export interface VerifierOptions {
 function infrastructureResult(
   result: TestRunResult,
   kind: InfrastructureFailureKind,
-  counts: Pick<VerifierResult, "isolatedRuns" | "isolatedPasses" | "fullSuiteRuns" | "fullSuitePasses">
+  counts: Pick<VerifierResult, "isolatedRuns" | "isolatedPasses" | "fullSuiteRuns" | "fullSuitePasses">,
+  env: Readonly<Record<string, string>> | undefined
 ): VerifierResult {
   return {
     ok: false,
     reason: "infrastructure_failure",
     infrastructureKind: kind,
-    detail: `${kind} failure: exit=${result.exitCode} cases=${result.cases.length} stderrTail=${JSON.stringify(result.stderr.split("\n").slice(-5).join("\n"))}`,
+    detail: `${kind} failure: command=${result.command} exit=${result.exitCode} cases=${result.cases.length} ${infrastructureEvidence(result, env)}`,
     ...counts,
   };
 }
@@ -98,7 +103,12 @@ export class Verifier {
       });
       const isolatedInfraKind = infrastructureFailureKind(result);
       if (isolatedInfraKind) {
-        return infrastructureResult(result, isolatedInfraKind, { isolatedRuns: i + 1, isolatedPasses, fullSuiteRuns: 0, fullSuitePasses: 0 });
+        return infrastructureResult(
+          result,
+          isolatedInfraKind,
+          { isolatedRuns: i + 1, isolatedPasses, fullSuiteRuns: 0, fullSuitePasses: 0 },
+          this.options.env
+        );
       }
       const matching = result.cases.find((testCase) => buildTestId(testCase) === testIdValue);
       if (!matching) {
@@ -144,7 +154,7 @@ export class Verifier {
           isolatedPasses,
           fullSuiteRuns: i + 1,
           fullSuitePasses,
-        });
+        }, this.options.env);
       }
       if (result.exitCode === 0) {
         fullSuitePasses += 1;

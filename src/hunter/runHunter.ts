@@ -1,6 +1,10 @@
 import type { TestRunner } from "../adapters/types.js";
 import type { EventLog } from "../events/EventLog.js";
-import { infrastructureFailureKind, type InfrastructureFailureKind } from "../testrunner/infrastructureFailure.js";
+import {
+  infrastructureEvidence,
+  infrastructureFailureKind,
+  type InfrastructureFailureKind,
+} from "../testrunner/infrastructureFailure.js";
 import { testId as buildTestId } from "../testrunner/junit.js";
 import type { RunTestsOptions, TestCaseResult, TestRunResult } from "../testrunner/types.js";
 import { QueueStore } from "../queue/QueueStore.js";
@@ -34,12 +38,11 @@ export class InfrastructureFailureError extends Error {
  * in one place.
  */
 function logInfrastructureFailure(ctx: HunterContext, result: TestRunResult, kind: InfrastructureFailureKind): InfrastructureFailureError {
-  const stderrTail = result.stderr.split("\n").slice(-20).join("\n");
   ctx.events.write({
     agent: "hunter",
     task: null,
     type: "infrastructure_failure",
-    detail: `kind=${kind} command=${result.command} cwd=${ctx.cwd} exit=${result.exitCode} cases=${result.cases.length} stderrTail=${JSON.stringify(stderrTail)}`,
+    detail: `kind=${kind} command=${result.command} cwd=${ctx.cwd} exit=${result.exitCode} cases=${result.cases.length} ${infrastructureEvidence(result, ctx.childEnv)}`,
   });
   return new InfrastructureFailureError(
     `test runner failed (${kind}): exit=${result.exitCode} cases=${result.cases.length}`,

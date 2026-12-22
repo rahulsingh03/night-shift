@@ -33,6 +33,25 @@ export interface FixerContext {
   readonly verifierOptions?: { readonly isolatedRuns?: number; readonly fullSuiteRuns?: number };
   /** The Fixer role's complete test-runner child env (workspace/roleEnv.ts); contains secrets, never logged. */
   readonly childEnv?: Readonly<Record<string, string>>;
+  /**
+   * Post-reset integrity check (workspace/isolation.ts ensureWorktreeIntegrity bound to this
+   * worktree): returns the generated files it had to recreate. Run after every reset and before
+   * every verification.
+   */
+  readonly ensureWorkspaceIntegrity?: () => readonly string[];
+}
+
+function checkIntegrity(ctx: FixerContext, task: string, when: string): void {
+  const repaired = ctx.ensureWorkspaceIntegrity?.() ?? [];
+  if (repaired.length > 0) {
+    ctx.events.write({ agent: "fixer", task, type: "workspace_integrity_repaired", detail: `${when}: regenerated ${repaired.join(", ")}` });
+  }
+}
+
+/** Resets a failed attempt (abandonFixAttempt) and immediately re-checks the generated files survived. */
+function abandonAndCheck(ctx: FixerContext, task: TaskRecord, branch: string): void {
+  abandonFixAttempt(ctx.worktreePath, ctx.baseCommit, branch);
+  checkIntegrity(ctx, task.testId, "after reset");
 }
 
 export type FixOutcome = "fixed" | "needs_human" | "retrying" | "no_task" | "no_source_file" | "infrastructure_failure";
@@ -57,7 +76,17 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
   const task = ctx.queue.claimForFixing(ctx.workerId, ctx.leaseMs);
   if (!task) return { outcome: "no_task" };
 
+  // Hard cap: a task already past the limit (e.g. counted up by an older build that charged
+  // infrastructure failures as attempts) goes straight to needs_human, never a 4th attempt.
+  if (task.attempts > MAX_FIX_ATTEMPTS) {
+    const notes = `attempt cap reached: ${task.attempts - 1} attempts already used (max ${MAX_FIX_ATTEMPTS})`;
+    ctx.queue.markNeedsHuman(task.id, ctx.workerId, notes);
+    ctx.events.write({ agent: "fixer", task: task.testId, type: "needs_human", detail: notes });
+    return { outcome: "needs_human", testId: task.testId, detail: notes };
+  }
+
   ctx.events.write({ agent: "fixer", task: task.testId, type: "claimed", detail: `attempt ${task.attempts}/${MAX_FIX_ATTEMPTS}` });
+  checkIntegrity(ctx, task.testId, "before attempt");
 
   const separatorIndex = task.testId.lastIndexOf("::");
   const classname = separatorIndex === -1 ? task.testId : task.testId.slice(0, separatorIndex);
@@ -74,7 +103,7 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
   try {
     beforeSource = readFileSync(absolutePath, "utf8");
   } catch {
-    abandonFixAttempt(ctx.worktreePath, ctx.baseCommit, branch);
+    abandonAndCheck(ctx, task, branch);
     return finishAttempt(ctx, task, "no_source_file", `"${relativePath}" does not exist in the worktree.`);
   }
 
@@ -86,6 +115,7 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
   });
 
   const afterSource = readFileSync(absolutePath, "utf8");
+  checkIntegrity(ctx, task.testId, "before verification");
   const verifier = new Verifier({
     runner: ctx.runner,
     cwd: ctx.appPath,
@@ -109,12 +139,13 @@ export async function attemptOneFix(ctx: FixerContext): Promise<FixAttemptResult
     return finishAttempt(ctx, task, "fixed");
   }
 
-  abandonFixAttempt(ctx.worktreePath, ctx.baseCommit, branch);
+  abandonAndCheck(ctx, task, branch);
   if (verdict.reason === "infrastructure_failure") {
-    // Not evidence about the fix: the tests never really ran. Back to the queue (never needs_human
-    // from this path); the worker counts consecutive connectivity failures and halts the role.
+    // Not evidence about the fix: the tests never really ran. Back to the queue with the attempt
+    // refunded (never needs_human from this path); the worker counts consecutive infrastructure
+    // failures and halts the role after 5 in a row (3 for database connectivity).
     const infraDetail = verdict.detail ?? "infrastructure failure";
-    ctx.queue.returnToQueue(task.id, ctx.workerId, `infrastructure failure during verification: ${infraDetail}`);
+    ctx.queue.returnToQueueRefundingAttempt(task.id, ctx.workerId, `infrastructure failure during verification: ${infraDetail}`);
     ctx.events.write({ agent: "fixer", task: task.testId, type: "infrastructure_failure", detail: infraDetail });
     return {
       outcome: "infrastructure_failure",

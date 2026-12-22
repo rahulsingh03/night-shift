@@ -18,6 +18,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   createWorktree,
+  ensureWorktreeIntegrity,
   listWorktrees,
   materializeVendor,
   parseComposerPsr4Mappings,
@@ -687,6 +688,20 @@ describe("workspace isolation", () => {
     const contents = readFileSync(path, "utf8");
     expect(contents).toContain(`REDIS_DB=${env.redisDb}`);
     expect(contents).not.toContain("APP_KEY="); // nothing to copy forward; absence, not a blank line
+  });
+
+  it("ensureWorktreeIntegrity regenerates exactly the generated files that went missing", () => {
+    const [, fixer] = setupIsolatedWorkspaces(options);
+    expect(ensureWorktreeIntegrity(fixer!.appPath, fixer!.env, options)).toEqual([]);
+
+    rmSync(join(fixer!.appPath, "phpunit.nightshift.xml"));
+    rmSync(join(fixer!.appPath, ".env.testing"));
+    rmSync(join(fixer!.appPath, "vendor"), { recursive: true, force: true });
+
+    expect(ensureWorktreeIntegrity(fixer!.appPath, fixer!.env, options)).toEqual(["phpunit.nightshift.xml", ".env.testing", "vendor/"]);
+    expect(readFileSync(join(fixer!.appPath, "phpunit.nightshift.xml"), "utf8")).not.toContain("drop_testing");
+    expect(readFileSync(join(fixer!.appPath, ".env.testing"), "utf8")).toContain(`DB_DATABASE=${fixer!.env.dbDatabase}`);
+    expect(existsSync(join(fixer!.appPath, "vendor", "autoload.php"))).toBe(true);
   });
 
   it("createWorktree refuses a relative destination path: worktree paths must always be absolute", () => {

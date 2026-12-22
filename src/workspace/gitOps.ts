@@ -53,10 +53,24 @@ export function commitAll(worktreePath: string, message: string): boolean {
   return true;
 }
 
-/** Discards every uncommitted change in the worktree (tracked and untracked), for a rejected/failed attempt. */
+/**
+ * Files Night Shift generates inside every worktree that are untracked (and, in the target repo,
+ * often not gitignored either: drop2 ignores vendor/ but not the other two). A reset must never
+ * delete them: run-20261222-075613's Fixer lost phpunit.nightshift.xml to a bare `git clean -fd`,
+ * and every attempt after the first then failed with exit 2 before a single test ran.
+ */
+export const PRESERVED_WORKTREE_FILES = ["phpunit.nightshift.xml", ".env.testing", "vendor/"] as const;
+
+/**
+ * Discards every uncommitted change in the worktree, for a rejected/failed attempt: `git reset
+ * --hard` for tracked files, then `git clean -fd` for untracked ones, with an explicit `-e` exclusion
+ * for each {@link PRESERVED_WORKTREE_FILES} entry (a basename pattern, so it matches inside the app
+ * subdirectory too). Never `-x`: ignored files (vendor/, the target's own caches) are left alone.
+ */
 export function resetWorktree(worktreePath: string): void {
-  runGit(["checkout", "--", "."], worktreePath);
-  runGit(["clean", "-fd"], worktreePath);
+  runGit(["reset", "--hard", "-q"], worktreePath);
+  const exclusions = PRESERVED_WORKTREE_FILES.flatMap((path) => ["-e", path]);
+  runGit(["clean", "-fd", ...exclusions], worktreePath);
 }
 
 /** Checks out a commit directly (detached HEAD), leaving whatever branch was checked out before. */

@@ -23,6 +23,8 @@ export interface TestRunResult {
   readonly command: string;
   /** Stderr only (not combined with stdout), truncated the same way as `output`; lets a caller log just the last N lines on an infrastructure failure. */
   readonly stderr: string;
+  /** Stdout only, truncated like `output`; set by every built-in adapter (PHPUnit reports config errors here). */
+  readonly stdout?: string;
 }
 
 export interface RunTestsOptions {

@@ -1,4 +1,26 @@
+import { redactSecrets } from "./spawnWithTimeout.js";
 import type { TestRunResult } from "./types.js";
+
+const EVIDENCE_TAIL_LINES = 20;
+const EVIDENCE_TAIL_CHARS = 800;
+
+function tail(text: string, env: Readonly<Record<string, string>> | undefined): string {
+  const lines = text.split("\n").slice(-EVIDENCE_TAIL_LINES).join("\n");
+  return redactSecrets(lines.slice(-EVIDENCE_TAIL_CHARS), env);
+}
+
+/**
+ * The evidence an infrastructure_failure event carries: the last 20 lines of stdout and of stderr
+ * (PHPUnit/Pest print configuration errors such as a missing --configuration file to stdout, which
+ * is why stderr alone came back empty in run-20261222-075613), each capped and with every
+ * secret-looking value of the child env (DB_PASSWORD) redacted a second time.
+ */
+export function infrastructureEvidence(
+  result: Pick<TestRunResult, "output" | "stderr" | "stdout">,
+  env?: Readonly<Record<string, string>>
+): string {
+  return `stdoutTail=${JSON.stringify(tail(result.stdout ?? result.output, env))} stderrTail=${JSON.stringify(tail(result.stderr, env))}`;
+}
 
 /**
  * Phrases meaning the test framework could not reach (or even load a driver for) its database or

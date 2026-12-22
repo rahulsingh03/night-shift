@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -107,6 +107,21 @@ describe("git ops against a real fixture repo", () => {
 
     expect(git(["status", "--porcelain"], repoPath)).toBe("");
     expect(existsSync(join(repoPath, "Scratch.php"))).toBe(false);
+  });
+
+  it("resetWorktree never deletes phpunit.nightshift.xml, .env.testing or vendor/ (untracked, not ignored)", () => {
+    mkdirSync(join(repoPath, "backend", "vendor"), { recursive: true });
+    for (const file of ["phpunit.nightshift.xml", ".env.testing", join("vendor", "autoload.php")]) {
+      writeFileSync(join(repoPath, "backend", file), "generated\n", "utf8");
+    }
+    writeFileSync(join(repoPath, "backend", "Scratch.php"), "<?php // untracked\n", "utf8");
+
+    resetWorktree(repoPath);
+
+    expect(existsSync(join(repoPath, "backend", "phpunit.nightshift.xml"))).toBe(true);
+    expect(existsSync(join(repoPath, "backend", ".env.testing"))).toBe(true);
+    expect(existsSync(join(repoPath, "backend", "vendor", "autoload.php"))).toBe(true);
+    expect(existsSync(join(repoPath, "backend", "Scratch.php"))).toBe(false); // other untracked files still go
   });
 
   it("checkoutDetached leaves HEAD detached at the given commit", () => {

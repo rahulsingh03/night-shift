@@ -488,6 +488,38 @@ export function materializeVendor(
   }
 }
 
+export type IntegrityOptions = Pick<
+  IsolationOptions,
+  "targetRepoPath" | "appSubdir" | "dbHost" | "dbPort" | "redisHost" | "redisPort" | "vendorPlatform" | "runCp" | "runComposer"
+>;
+
+/**
+ * The quick post-reset integrity check: phpunit.nightshift.xml, .env.testing and vendor/ must all
+ * exist in appPath. Any that is missing is regenerated the same way setupIsolatedWorkspaces made it
+ * (phpunit.nightshift.xml only when the worktree has a phpunit.xml to derive it from; vendor/ only
+ * when materializeVendor has something to build it from). Returns the names it had to regenerate,
+ * so the caller can log a repair -- an empty list means nothing was missing.
+ */
+export function ensureWorktreeIntegrity(appPath: string, env: WorktreeEnv, options: IntegrityOptions): string[] {
+  const repaired: string[] = [];
+  if (!existsSync(join(appPath, "phpunit.nightshift.xml")) && writeNightShiftPhpunitConfig(appPath) !== null) {
+    repaired.push("phpunit.nightshift.xml");
+  }
+  if (!existsSync(join(appPath, ".env.testing"))) {
+    writeEnvTesting(appPath, env, options);
+    repaired.push(".env.testing");
+  }
+  if (!existsSync(join(appPath, "vendor"))) {
+    materializeVendor(options.targetRepoPath, appPath, options.appSubdir, {
+      ...(options.vendorPlatform !== undefined ? { platform: options.vendorPlatform } : {}),
+      ...(options.runCp ? { runCp: options.runCp } : {}),
+      ...(options.runComposer ? { runComposer: options.runComposer } : {}),
+    });
+    if (existsSync(join(appPath, "vendor"))) repaired.push("vendor/");
+  }
+  return repaired;
+}
+
 /**
  * Parses vendor/composer/autoload_psr4.php (Composer's own generated PSR-4 map) into the same
  * {@link Psr4Mapping} shape classFilePath.ts already uses, by regexing composer's fixed generated

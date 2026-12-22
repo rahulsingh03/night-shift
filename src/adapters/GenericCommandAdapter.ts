@@ -68,7 +68,7 @@ export class GenericCommandAdapter implements TestFrameworkAdapter {
       const junitPath = isAbsolute(junitPathResolved) ? junitPathResolved : join(options.cwd, junitPathResolved);
 
       const started = Date.now();
-      const { exitCode, timedOut, output, stderr } = await spawnWithTimeout(command, [], {
+      const { exitCode, timedOut, output, stdout, stderr } = await spawnWithTimeout(command, [], {
         cwd: options.cwd,
         timeoutMs: options.timeoutMs ?? this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
         shell: true,
@@ -83,6 +83,7 @@ export class GenericCommandAdapter implements TestFrameworkAdapter {
         durationMs: Date.now() - started,
         command,
         stderr: truncateOutput(stderr),
+        stdout: truncateOutput(stdout),
       };
     } finally {
       rmSync(junitDir, { recursive: true, force: true });

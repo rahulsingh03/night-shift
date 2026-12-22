@@ -115,7 +115,7 @@ export class PytestAdapter implements TestFrameworkAdapter {
       const args = this.buildArgs(options, junitPath);
       const binary = this.resolveBinary();
       const started = Date.now();
-      const { exitCode, timedOut, output, stderr } = await spawnWithTimeout(binary, args, {
+      const { exitCode, timedOut, output, stdout, stderr } = await spawnWithTimeout(binary, args, {
         cwd: options.cwd,
         timeoutMs: options.timeoutMs ?? this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
         ...(options.env ? { env: options.env } : {}),
@@ -129,6 +129,7 @@ export class PytestAdapter implements TestFrameworkAdapter {
         durationMs: Date.now() - started,
         command: `${binary} ${args.join(" ")}`,
         stderr: truncateOutput(stderr),
+        stdout: truncateOutput(stdout),
       };
     } finally {
       rmSync(junitDir, { recursive: true, force: true });

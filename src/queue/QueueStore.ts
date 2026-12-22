@@ -249,6 +249,16 @@ export class QueueStore {
     return this.transitionById(id, "fixing", "needs_human", workerId, { notes });
   }
 
+  /**
+   * fixing -> confirmed_flaky without consuming an attempt: undoes the claim's `attempts + 1`, for
+   * an attempt that never got to test the fix at all (an infrastructure failure). Clears the lease.
+   */
+  returnToQueueRefundingAttempt(id: number, workerId: string, notes: string): TaskRecord {
+    const current = this.getById(id);
+    const attempts = Math.max(0, (current?.attempts ?? 1) - 1);
+    return this.transitionById(id, "fixing", "confirmed_flaky", workerId, { notes, attempts });
+  }
+
   /** fixing -> confirmed_flaky: a failed attempt that still has retries left. Clears the lease. */
   returnToQueue(id: number, workerId: string, notes: string): TaskRecord {
     return this.transitionById(id, "fixing", "confirmed_flaky", workerId, { notes });

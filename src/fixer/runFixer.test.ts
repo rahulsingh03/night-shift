@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -69,6 +69,36 @@ function writeFakePestBinary(dir: string, exitCode: number): string {
   chmodSync(path, 0o755);
   return path;
 }
+
+/**
+ * Behaves like real PHPUnit/Pest about its config: if the --configuration file is missing it prints
+ * the error to stdout (echoing DB_PASSWORD, to prove redaction) and exits 2 without writing junit.
+ */
+function writeConfigAwarePestBinary(dir: string): string {
+  const path = join(dir, "config-aware-pest.mjs");
+  writeFileSync(
+    path,
+    [
+      "#!/usr/bin/env node",
+      'import { existsSync, writeFileSync } from "node:fs";',
+      "const args = process.argv.slice(2);",
+      'const config = (args.find((a) => a.startsWith("--configuration=")) ?? "").slice("--configuration=".length);',
+      "if (!config || !existsSync(config)) {",
+      '  console.log(`Could not read XML from file "${config}" (password ${process.env.DB_PASSWORD ?? ""})`);',
+      "  process.exit(2);",
+      "}",
+      'const junitIdx = args.indexOf("--log-junit");',
+      'writeFileSync(args[junitIdx + 1], \'<testsuite><testcase name="it is flaky" class="FooTest"><failure>still flaky</failure></testcase></testsuite>\', "utf8");',
+      "process.exit(1);",
+      "",
+    ].join("\n"),
+    "utf8"
+  );
+  chmodSync(path, 0o755);
+  return path;
+}
+
+const GENERATED_FILES = ["phpunit.nightshift.xml", ".env.testing", join("vendor", "autoload.php")];
 
 describe("attemptOneFix", () => {
   let root: string;
@@ -165,6 +195,84 @@ describe("attemptOneFix", () => {
     const task = queue.getByTestId("FooTest::it is flaky")!;
     expect(task.state).toBe("needs_human");
     expect(task.attempts).toBe(MAX_FIX_ATTEMPTS);
+  });
+
+  describe("reset-then-run (regression: run-20261222-075613)", () => {
+    const fakeCredential = ["not", "a", "real", "value"].join("-");
+
+    function writeGeneratedFiles(): void {
+      // untracked and NOT gitignored, exactly like in drop2's worktrees
+      writeFileSync(join(worktreePath, "phpunit.nightshift.xml"), "<phpunit/>\n", "utf8");
+      writeFileSync(join(worktreePath, ".env.testing"), "APP_ENV=testing\n", "utf8");
+      mkdirSync(join(worktreePath, "vendor"), { recursive: true });
+      writeFileSync(join(worktreePath, "vendor", "autoload.php"), "<?php\n", "utf8");
+    }
+
+    function configAwareContext(overrides: Partial<FixerContext> = {}): FixerContext {
+      return baseContext(new FakeFixerAgent(), 1, {
+        runner: new PestRunner({ pestBinary: writeConfigAwarePestBinary(root) }),
+        childEnv: { PATH: process.env.PATH ?? "", DB_PASSWORD: fakeCredential },
+        ...overrides,
+      });
+    }
+
+    it("two consecutive attempts both really run: the reset keeps phpunit.nightshift.xml, .env.testing and vendor/", async () => {
+      writeGeneratedFiles();
+
+      const first = await attemptOneFix(configAwareContext());
+      const second = await attemptOneFix(configAwareContext());
+
+      expect(first.outcome).toBe("retrying");
+      expect(second.outcome).toBe("retrying"); // before the fix: infrastructure_failure, exit=2
+      for (const file of GENERATED_FILES) expect(existsSync(join(worktreePath, file))).toBe(true);
+      expect(queue.getByTestId("FooTest::it is flaky")!.attempts).toBe(2);
+    });
+
+    it("regenerates a missing generated file after the reset, via the integrity hook", async () => {
+      writeGeneratedFiles();
+      const repairs: string[] = [];
+      const ensureWorkspaceIntegrity = (): string[] => {
+        const missing = GENERATED_FILES.filter((file) => !existsSync(join(worktreePath, file)));
+        if (missing.includes("phpunit.nightshift.xml")) {
+          writeFileSync(join(worktreePath, "phpunit.nightshift.xml"), "<phpunit/>\n", "utf8");
+        }
+        repairs.push(...missing);
+        return missing;
+      };
+      await attemptOneFix(configAwareContext({ ensureWorkspaceIntegrity }));
+      rmSync(join(worktreePath, "phpunit.nightshift.xml")); // lost some other way
+
+      const second = await attemptOneFix(configAwareContext({ ensureWorkspaceIntegrity }));
+
+      expect(second.outcome).toBe("retrying");
+      expect(repairs).toContain("phpunit.nightshift.xml");
+    });
+
+    it("an infrastructure failure refunds the attempt and logs the redacted stdout tail", async () => {
+      // no generated files at all: pest exits 2 with its config error on stdout
+      const result = await attemptOneFix(configAwareContext());
+
+      expect(result.outcome).toBe("infrastructure_failure");
+      const task = queue.getByTestId("FooTest::it is flaky")!;
+      expect(task.state).toBe("confirmed_flaky");
+      expect(task.attempts).toBe(0); // infrastructure failures never consume an attempt
+      expect(result.detail).toContain("stdoutTail=");
+      expect(result.detail).toContain("Could not read XML");
+      expect(result.detail).not.toContain(fakeCredential);
+      expect(result.detail).toContain("[redacted]");
+    });
+  });
+
+  it("never starts a 4th attempt: a task already past the cap goes straight to needs_human", async () => {
+    for (let i = 0; i < MAX_FIX_ATTEMPTS; i += 1) {
+      const claimed = queue.claimForFixing("fixer-1", 60_000)!; // what an older build left behind
+      queue.returnToQueue(claimed.id, "fixer-1", "old infrastructure failure");
+    }
+
+    const result = await attemptOneFix(baseContext(new FakeFixerAgent(), 1));
+
+    expect(result.outcome).toBe("needs_human");
+    expect(queue.getByTestId("FooTest::it is flaky")!.state).toBe("needs_human");
   });
 
   it("rejects a fix that only deletes the test, via the diff guard, before spending any pest runs", async () => {

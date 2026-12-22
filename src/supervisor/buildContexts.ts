@@ -10,7 +10,7 @@ import { selectAdapter } from "../adapters/selectAdapter.js";
 import type { TestFrameworkAdapter } from "../adapters/types.js";
 import { SpendLedger } from "./spendLedger.js";
 import { runPathsFor, type RunPaths } from "./paths.js";
-import { worktreeEnv } from "../workspace/isolation.js";
+import { ensureWorktreeIntegrity, worktreeEnv } from "../workspace/isolation.js";
 import { roleEnv } from "../workspace/roleEnv.js";
 
 /**
@@ -131,6 +131,15 @@ export function buildFixerResources(config: NightShiftConfig, runId: string, bas
     leaseMs: DEFAULT_LEASE_MS,
     cheatPatterns: runner.cheatPatterns(),
     childEnv,
+    ensureWorkspaceIntegrity: () =>
+      ensureWorktreeIntegrity(paths.fixerAppPath, worktreeEnv("fixer", config), {
+        targetRepoPath: config.targetRepoPath,
+        appSubdir: config.appSubdir,
+        dbHost: config.dbHost,
+        dbPort: config.dbPort,
+        redisHost: config.redisHost,
+        redisPort: config.redisPort,
+      }),
   };
 
   return {
