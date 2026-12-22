@@ -1,5 +1,7 @@
 import { agent, runAgent, type ModelProvider } from "@future-agi/omega-core";
 import { createReadFileTool, createWriteFileTool } from "../tools/fsTools.js";
+import type { EventLog } from "../events/EventLog.js";
+import { logToolDenials, type FileToolGuard } from "../tools/toolDenials.js";
 import { createGetTaskTool } from "../tools/fixerQueueTools.js";
 import { createRunTestsTool } from "../tools/testTools.js";
 import { HYPOTHESIS_PREFIX, type QueueStore } from "../queue/QueueStore.js";
@@ -51,6 +53,10 @@ export interface RealFixerAgentOptions {
   readonly maxTokensPerTask?: number;
   /** The Fixer role's test-runner child env, handed to run_tests (never shown to the model). */
   readonly childEnv?: Readonly<Record<string, string>>;
+  /** Repos the file tools must never reach: the target checkout and PROTECTED_REPO_PATHS. */
+  readonly deniedRoots?: readonly string[];
+  /** Where refused paths are logged (tool_denied). */
+  readonly events?: EventLog;
 }
 
 const DEFAULT_MAX_TOKENS_PER_TASK = 200_000;
@@ -67,8 +73,12 @@ export class RealFixerAgent implements FixerAgent {
   constructor(private readonly options: RealFixerAgentOptions) {}
 
   async attemptFix(input: FixInput): Promise<void> {
-    const readFile = createReadFileTool(this.options.appPath);
-    const writeFile = createWriteFileTool(this.options.appPath);
+    const guard: FileToolGuard = {
+      ...(this.options.deniedRoots ? { deniedRoots: this.options.deniedRoots } : {}),
+      ...(this.options.events ? { onDenied: logToolDenials(this.options.events, "fixer", input.testId) } : {}),
+    };
+    const readFile = createReadFileTool(this.options.appPath, guard);
+    const writeFile = createWriteFileTool(this.options.appPath, guard);
     const runTests = createRunTestsTool({
       cwd: this.options.appPath,
       ...(this.options.timeoutMs !== undefined ? { timeoutMs: this.options.timeoutMs } : {}),

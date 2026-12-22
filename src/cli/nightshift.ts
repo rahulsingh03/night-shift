@@ -4,7 +4,9 @@ import { existsSync, mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { loadConfig, redactedConfigSummary, type NightShiftConfig } from "../config/env.js";
+import { loadConfig, redactedConfigSummary, resolveRunsRoot, type NightShiftConfig } from "../config/env.js";
+import { resolveResumeSettings, runSettingsOf, workerEnv } from "../config/runSettings.js";
+import { assertUnderWorkRoot, configureWorkRoot } from "../workspace/workRoot.js";
 import { REPORT_ROLES, writeMorningReport } from "../report/morningReport.js";
 import { loadRepoDotenv } from "../config/loadDotenv.js";
 import { firstLines } from "../events/errorText.js";
@@ -14,7 +16,7 @@ import { checkWorkerContexts } from "../supervisor/workerContextCheck.js";
 import { runRoleDbCanary } from "../supervisor/roleDbCanary.js";
 import { roleEnv } from "../workspace/roleEnv.js";
 import { worktreeEnv } from "../workspace/isolation.js";
-import { createRun, generateRunId, loadRun, resumeRun, runExists, type ResumedRun } from "../supervisor/RunStore.js";
+import { createRun, generateRunId, loadRun, recordedSettings, resumeRun, runExists, saveRunSettings, type ResumedRun } from "../supervisor/RunStore.js";
 import { selectConfiguredAdapter } from "../supervisor/buildContexts.js";
 import { globalLockPath, RunLock, runLockPath } from "../supervisor/runLock.js";
 import { SUPERVISOR_PID_ENV } from "../supervisor/workerGuard.js";
@@ -53,6 +55,7 @@ export function failureBanner(runId: string, stopReason: string | null, reason: 
 interface ParsedArgs {
   readonly resumeRunId: string | null;
   readonly fakeModel: boolean;
+  readonly overrideModel: boolean;
 }
 
 function parseArgs(argv: readonly string[]): ParsedArgs {
@@ -60,6 +63,7 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
   return {
     resumeRunId: resumeIndex === -1 ? null : (argv[resumeIndex + 1] ?? null),
     fakeModel: argv.includes("--fake-model"),
+    overrideModel: argv.includes("--override-model"),
   };
 }
 
@@ -70,53 +74,70 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
  * set). Resolves or creates the run record, sets up (or reuses) Hunter's and Fixer's isolated
  * worktrees, then starts the supervisor, which spawns each role as its own OS process and enforces
  * the deadline and spend cap. Refuses to start or resume while another run's supervisor or workers
- * are alive, before creating or changing anything in a run folder.
+ * are alive, before creating or changing anything in a run folder. A resume uses the model, fake-model
+ * mode, budget and hours saved in run.json; a different current value needs --override-model.
  */
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
   const args = parseArgs(argv);
-  if (args.fakeModel) process.env.NIGHTSHIFT_FAKE_MODEL = "1";
-  const config = loadConfig();
+  if (args.overrideModel && !args.resumeRunId) throw new Error("--override-model only applies to --resume <run-id>.");
+  let env: NodeJS.ProcessEnv = { ...process.env, ...(args.fakeModel ? { NIGHTSHIFT_FAKE_MODEL: "1" } : {}) };
 
   const runId = args.resumeRunId ?? generateRunId();
-  if (args.resumeRunId && !runExists(config.runsRoot, runId)) {
-    throw new Error(`--resume ${runId}: no such run in ${config.runsRoot}.`);
+  let overridden: readonly string[] = [];
+  if (args.resumeRunId) {
+    const runsRoot = resolveRunsRoot(env);
+    if (!runExists(runsRoot, runId)) throw new Error(`--resume ${runId}: no such run in ${runsRoot}.`);
+    ({ env, overridden } = resolveResumeSettings(runId, recordedSettings(loadRun(runsRoot, runId)), env, args.overrideModel));
   }
+  const config = loadConfig(env);
 
   mkdirSync(config.workRoot, { recursive: true });
+  configureWorkRoot(config.workRoot);
   const locks = [RunLock.acquire(globalLockPath(config.workRoot), runId)];
   try {
     if (!args.resumeRunId) {
       createRun(config.runsRoot, {
         runId,
-        runHours: config.runHours,
-        maxUsd: config.maxUsd,
+        ...runSettingsOf(config),
         baseCommit: resolvePinnedCommit(config.targetRepoPath),
         targetRepoPath: config.targetRepoPath,
-        fakeModel: config.fakeModel,
       });
     }
     // Still needed: the same run could be resumed with another work root, past the global lock.
     locks.push(RunLock.acquire(runLockPath(join(config.runsRoot, runId)), runId));
-    await runSession(config, runId, args.resumeRunId ? resumeRun(config.runsRoot, runId) : null, locks);
+    if (args.resumeRunId) saveRunSettings(config.runsRoot, runId, runSettingsOf(config));
+    const resumed = args.resumeRunId ? resumeRun(config.runsRoot, runId) : null;
+    await runSession({ config, env: workerEnv(config, env, runId), runId, resumed, overridden, locks });
   } finally {
     for (const lock of locks) lock.release();
   }
 }
 
+interface Session {
+  /** Resolved once, here in the supervisor. */
+  readonly config: NightShiftConfig;
+  /** The same config as the environment both workers get. */
+  readonly env: NodeJS.ProcessEnv;
+  readonly runId: string;
+  readonly resumed: ResumedRun | null;
+  readonly overridden: readonly string[];
+  readonly locks: readonly RunLock[];
+}
+
 /** One session of a run, from its start or resume until it stops and every worker has exited. */
-async function runSession(config: NightShiftConfig, runId: string, resumed: ResumedRun | null, locks: readonly RunLock[]): Promise<void> {
+async function runSession({ config, env, runId, resumed, overridden, locks }: Session): Promise<void> {
   const record = loadRun(config.runsRoot, runId);
   const adapter = selectConfiguredAdapter(config);
   const events = EventLog.forRun(runId, "supervisor", { runsRoot: config.runsRoot });
 
   const activeTime = resumed
-    ? ` remainingHours=${resumed.remainingHours.toFixed(4)} activeHours=${resumed.activeHours.toFixed(4)} runHours=${record.runHours} previousStop=${resumed.previousStopReason ?? "none recorded"}`
+    ? ` remainingHours=${resumed.remainingHours.toFixed(4)} activeHours=${resumed.activeHours.toFixed(4)} runHours=${record.runHours} previousStop=${resumed.previousStopReason ?? "none recorded"} overridden=[${overridden.join("; ")}]`
     : "";
   events.write({
     agent: "supervisor",
     task: null,
     type: resumed ? "run_resumed" : "run_started",
-    detail: `runId=${runId} fakeModel=${config.fakeModel} maxUsd=${config.maxUsd} deadlineAt=${record.deadlineAt}${activeTime}`,
+    detail: `runId=${runId} model=${config.omegaModel ?? "none"} fakeModel=${config.fakeModel} maxUsd=${config.maxUsd} deadlineAt=${record.deadlineAt}${activeTime}`,
   });
   if (resumed?.remainingHours === 0) {
     events.write({ agent: "supervisor", task: null, type: "run_stopped", detail: "deadline_reached" });
@@ -129,6 +150,8 @@ async function runSession(config: NightShiftConfig, runId: string, resumed: Resu
   }
   if (resumed) {
     console.log(`Resuming ${runId}: ${(resumed.remainingHours * 60).toFixed(1)} active minutes left, until ${record.deadlineAt}`);
+    console.log(`Model: ${config.fakeModel ? "fake (no calls, no spend)" : config.omegaModel}; budget $${config.maxUsd} for the whole run.`);
+    if (overridden.length > 0) console.log(`Changed by --override-model: ${overridden.join("; ")}`);
   }
   events.write({ agent: "supervisor", task: null, type: "config_resolved", detail: redactedConfigSummary(config) });
 
@@ -175,9 +198,8 @@ async function runSession(config: NightShiftConfig, runId: string, resumed: Resu
   // with, paths derived the way the worker derives them, so a supervisor/worker path mismatch (the
   // relative-path ENOENT of run-20261221-204501) fails here instead of hiding behind a check that
   // only ever saw the supervisor's own absolute paths.
-  const childEnv: NodeJS.ProcessEnv = { ...process.env, NIGHTSHIFT_RUN_ID: runId };
   const expectedAppPaths = Object.fromEntries(handles.map((handle) => [handle.role, handle.appPath])) as Record<WorkerRole, string>;
-  const workerChecks = await checkWorkerContexts({ childEnv, runId, expectedAppPaths, nightShiftRoot: config.nightShiftRoot, adapter });
+  const workerChecks = await checkWorkerContexts({ childEnv: env, runId, expectedAppPaths, nightShiftRoot: config.nightShiftRoot, adapter });
   for (const check of workerChecks) {
     if (!check.ok) {
       const detail = `role=${check.role} appPath=${check.workerAppPath}: ${check.detail}`;
@@ -222,7 +244,8 @@ async function runSession(config: NightShiftConfig, runId: string, resumed: Resu
       // stderr is piped (and still echoed) so the supervisor can log a crash's last error message.
       // The IPC channel carries no messages: it closing tells the worker this process is gone.
       const child = spawn(process.execPath, [...TSX_ARGS, WORKER_SCRIPTS[role]], {
-        env: { ...process.env, NIGHTSHIFT_RUN_ID: runId, [SUPERVISOR_PID_ENV]: String(process.pid) },
+        cwd: assertUnderWorkRoot(config.workRoot),
+        env: { ...env, [SUPERVISOR_PID_ENV]: String(process.pid) },
         stdio: ["inherit", "inherit", "pipe", "ipc"],
       });
       if (child.pid !== undefined) for (const lock of locks) lock.setWorker(role, child.pid);

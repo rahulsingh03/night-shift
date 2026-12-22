@@ -1,6 +1,8 @@
 import { agent, runAgent, type ModelProvider } from "@future-agi/omega-core";
 import type { FlakeCategory } from "../queue/types.js";
+import type { EventLog } from "../events/EventLog.js";
 import { createReadFileTool } from "../tools/fsTools.js";
+import { logToolDenials } from "../tools/toolDenials.js";
 import { createRecordHypothesisTool } from "../tools/queueTools.js";
 import { createRunTestsTool } from "../tools/testTools.js";
 import type { QueueStore } from "../queue/QueueStore.js";
@@ -77,6 +79,10 @@ export interface RealHunterAgentOptions {
   readonly maxTokensPerTask?: number;
   /** The Hunter role's test-runner child env, handed to run_tests (never shown to the model). */
   readonly childEnv?: Readonly<Record<string, string>>;
+  /** Repos read_file must never reach: the target checkout and PROTECTED_REPO_PATHS. */
+  readonly deniedRoots?: readonly string[];
+  /** Where refused paths are logged (tool_denied). */
+  readonly events?: EventLog;
 }
 
 const DEFAULT_MAX_TOKENS_PER_TASK = 200_000;
@@ -96,7 +102,10 @@ export class RealHunterAgent implements HunterAgent {
   constructor(private readonly options: RealHunterAgentOptions) {}
 
   async hypothesize(input: HypothesisInput): Promise<Hypothesis> {
-    const readFile = createReadFileTool(this.options.appPath);
+    const readFile = createReadFileTool(this.options.appPath, {
+      ...(this.options.deniedRoots ? { deniedRoots: this.options.deniedRoots } : {}),
+      ...(this.options.events ? { onDenied: logToolDenials(this.options.events, "hunter", input.testId) } : {}),
+    });
     const runTests = createRunTestsTool({
       cwd: this.options.appPath,
       ...(this.options.childEnv ? { env: this.options.childEnv } : {}),

@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { linkSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { workRoot } from "../workspace/workRoot.js";
 
 export interface LockedProcess {
   /** "supervisor", "hunter" or "fixer". */
@@ -28,7 +29,7 @@ export function globalLockPath(workRoot: string): string {
 function processStartTime(pid: number): string | null {
   try {
     const env = { LC_ALL: "C", TZ: "UTC" };
-    const started = execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", env, stdio: ["ignore", "pipe", "ignore"] });
+    const started = execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], { cwd: workRoot(), encoding: "utf8", env, stdio: ["ignore", "pipe", "ignore"] });
     const at = Date.parse(`${started.trim()} UTC`);
     return Number.isNaN(at) ? null : new Date(at).toISOString();
   } catch {

@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import { loadConfig } from "../config/env.js";
+import { workerSettingsSummary } from "../config/runSettings.js";
+import { configureWorkRoot } from "../workspace/workRoot.js";
 import { runFixLoop } from "../fixer/fixLoop.js";
 import { isPastDeadline, loadRun } from "../supervisor/RunStore.js";
 import { buildFixerResources } from "../supervisor/buildContexts.js";
@@ -20,8 +22,10 @@ async function main(): Promise<void> {
     return;
   }
 
+  configureWorkRoot(config.workRoot);
   const record = loadRun(config.runsRoot, runId);
   const resources = buildFixerResources(config, runId, record.baseCommit);
+  resources.events.write({ agent: "fixer", task: null, type: "config_resolved", detail: workerSettingsSummary("fixer", config, record.deadlineAt) });
   resources.events.startHeartbeat();
 
   const { queue, workerId } = resources.context;

@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { RecordedSettings, RunSettings } from "../config/runSettings.js";
 
 export type RunStatus = "running" | "stopped";
 
@@ -18,6 +19,8 @@ export interface RunRecord {
   readonly baseCommit: string;
   readonly targetRepoPath: string;
   readonly fakeModel: boolean;
+  /** provider:model, never a key; null when none was configured. Absent only in records from older versions. */
+  readonly model?: string | null;
   readonly status: RunStatus;
   readonly stopReason?: string;
 }
@@ -50,6 +53,7 @@ export interface CreateRunInput {
   readonly baseCommit: string;
   readonly targetRepoPath: string;
   readonly fakeModel: boolean;
+  readonly model?: string | null;
   readonly now?: Date;
 }
 
@@ -71,6 +75,7 @@ export function createRun(runsRoot: string, input: CreateRunInput): RunRecord {
     baseCommit: input.baseCommit,
     targetRepoPath: input.targetRepoPath,
     fakeModel: input.fakeModel,
+    model: input.model ?? null,
     status: "running",
   };
   mkdirSync(join(runsRoot, input.runId), { recursive: true });
@@ -87,6 +92,20 @@ export function loadRun(runsRoot: string, runId: string): RunRecord {
 
 export function runExists(runsRoot: string, runId: string): boolean {
   return existsSync(runFilePath(runsRoot, runId));
+}
+
+function runHoursOf(record: RunRecord): number {
+  return record.runHours ?? (Date.parse(record.deadlineAt) - Date.parse(record.startedAt)) / MS_PER_HOUR;
+}
+
+/** The settings the run was started with (or last switched to). */
+export function recordedSettings(record: RunRecord): RecordedSettings {
+  return { model: record.model, fakeModel: record.fakeModel, maxUsd: record.maxUsd, runHours: runHoursOf(record) };
+}
+
+/** Saves the settings a resumed session uses; call before resumeRun, which works out the time left from runHours. */
+export function saveRunSettings(runsRoot: string, runId: string, settings: RunSettings): RunRecord {
+  return saveRun(runsRoot, { ...loadRun(runsRoot, runId), ...settings });
 }
 
 /** Adds the time since the last checkpoint to activeSeconds; a stopped run is never charged. */
@@ -143,7 +162,7 @@ export interface ResumedRun {
  */
 export function resumeRun(runsRoot: string, runId: string, now: Date = new Date()): ResumedRun {
   const { stopReason: previousStopReason, ...previous } = loadRun(runsRoot, runId);
-  const runHours = previous.runHours ?? (Date.parse(previous.deadlineAt) - Date.parse(previous.startedAt)) / MS_PER_HOUR;
+  const runHours = runHoursOf(previous);
   const activeSeconds = previous.activeSeconds ?? activeSecondsFromEvents(runsRoot, runId);
   const remainingMs = Math.max(0, Math.round(runHours * MS_PER_HOUR - activeSeconds * 1000));
   const base: RunRecord = { ...previous, runHours, activeSeconds };

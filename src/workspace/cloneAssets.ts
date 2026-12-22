@@ -1,6 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, rmSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { gitOnTarget } from "./git.js";
+import { assertUnderWorkRoot } from "./workRoot.js";
 
 /** Copies `source` to `dest` (dest must not exist yet). Test injection point. */
 export type CloneCopy = (source: string, dest: string) => void;
@@ -26,16 +28,12 @@ export interface CloneAssetsResult {
   readonly tracked: readonly string[];
 }
 
-// Resolved through PATH by design (same reasoning as isolation.ts's runGit): a fixed binary with
-// caller-built arguments, never model or user text.
-function runCommand(command: string, args: readonly string[], cwd?: string): string {
-  return execFileSync(command, args, { encoding: "utf8", ...(cwd ? { cwd } : {}) }).trim();
-}
-
 /** `cp -Rc` (APFS copy-on-write clone) on macOS, plain `cp -R` elsewhere. Never a symlink. */
 export function defaultCloneCopy(platform: NodeJS.Platform = process.platform): CloneCopy {
   return (source, dest) => {
-    runCommand("cp", [platform === "darwin" ? "-Rc" : "-R", source, dest]);
+    // Resolved through PATH by design (same reasoning as git.ts): fixed binary, caller-built arguments.
+    // eslint-disable-next-line sonarjs/no-os-command-from-path
+    execFileSync("cp", [platform === "darwin" ? "-Rc" : "-R", source, dest], { cwd: assertUnderWorkRoot(dirname(dest)) });
   };
 }
 
@@ -46,7 +44,7 @@ function isInside(root: string, candidate: string): boolean {
 
 /** True when git tracks the path (or anything under it) in the target repo. */
 function isTracked(targetRepoPath: string, relPath: string): boolean {
-  return runCommand("git", ["ls-files", "--", relPath], targetRepoPath).length > 0;
+  return gitOnTarget(targetRepoPath, ["ls-files", "--", relPath]).length > 0;
 }
 
 /**

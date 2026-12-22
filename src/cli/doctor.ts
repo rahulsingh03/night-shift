@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { loadConfig, NIGHTSHIFT_PACKAGE_ROOT, type NightShiftConfig } from "../config/env.js";
 import { loadRepoDotenv } from "../config/loadDotenv.js";
 import { redisPing } from "../supervisor/redisPing.js";
+import { configureWorkRoot, workRoot } from "../workspace/workRoot.js";
 import { redactSecrets } from "../testrunner/spawnWithTimeout.js";
 
 export interface DoctorCheck {
@@ -52,7 +53,7 @@ export function modelKeyEnvVar(model: string): string {
 
 function defaultRunCommand(command: string, args: readonly string[], env?: Readonly<Record<string, string>>): CommandResult {
   // Resolved through PATH by design: doctor's job is to check the tools on the operator's PATH.
-  const result = spawnSync(command, args, { encoding: "utf8", timeout: 20_000, ...(env ? { env: { ...env } } : {}) });
+  const result = spawnSync(command, args, { cwd: workRoot(), encoding: "utf8", timeout: 20_000, ...(env ? { env: { ...env } } : {}) });
   if (result.error) return { status: null, output: result.error.message };
   return { status: result.status, output: `${result.stdout ?? ""}${result.stderr ?? ""}`.trim() };
 }
@@ -202,9 +203,22 @@ export function clonePathsCheck(config: NightShiftConfig): DoctorCheck {
   };
 }
 
+/** Every command the doctor runs starts in the work folder, like the rest of Night Shift's. */
+function prepareWorkRoot(env: NodeJS.ProcessEnv): void {
+  let path = join(NIGHTSHIFT_PACKAGE_ROOT, ".work");
+  try {
+    path = loadConfig(env).workRoot;
+  } catch {
+    // an invalid config is reported by runDoctor's own config check
+  }
+  mkdirSync(path, { recursive: true });
+  configureWorkRoot(path);
+}
+
 async function main(): Promise<void> {
   const fakeModel = process.argv.includes("--fake-model");
   const env = fakeModel ? { ...process.env, NIGHTSHIFT_FAKE_MODEL: "1" } : process.env;
+  prepareWorkRoot(env);
   const checks = await runDoctor(env);
   for (const check of checks) console.log(formatCheck(check));
   const failed = checks.filter((check) => !check.ok).length;

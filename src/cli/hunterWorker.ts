@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import { loadConfig } from "../config/env.js";
+import { workerSettingsSummary } from "../config/runSettings.js";
+import { configureWorkRoot } from "../workspace/workRoot.js";
 import { runHuntLoop } from "../hunter/huntLoop.js";
 import { isPastDeadline, loadRun } from "../supervisor/RunStore.js";
 import { buildHunterResources } from "../supervisor/buildContexts.js";
@@ -22,8 +24,10 @@ async function main(): Promise<void> {
     return;
   }
 
+  configureWorkRoot(config.workRoot);
   const record = loadRun(config.runsRoot, runId);
   const resources = buildHunterResources(config, runId);
+  resources.events.write({ agent: "hunter", task: null, type: "config_resolved", detail: workerSettingsSummary("hunter", config, record.deadlineAt) });
   resources.events.startHeartbeat();
   resources.context.soak?.start();
 

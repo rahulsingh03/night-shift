@@ -1,13 +1,4 @@
-import { execFileSync } from "node:child_process";
-
-// Resolved through PATH by design: see isolation.ts's runGit for the same reasoning. Every
-// argument here is either a fixed flag or a value this module itself built (a branch name derived
-// by slugify, a commit sha, a repo-relative path), never raw user/model text passed straight
-// through, so a PATH-injection or argument-injection reading does not apply.
-function runGit(args: readonly string[], cwd: string): string {
-  // eslint-disable-next-line sonarjs/no-os-command-from-path
-  return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
-}
+import { gitInWorktree as runGit } from "./git.js";
 
 /** Turns an arbitrary test id into a safe git branch segment: lowercase, [a-z0-9-] only. */
 export function slugify(input: string): string {

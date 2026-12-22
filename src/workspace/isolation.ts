@@ -6,6 +6,8 @@ import type { EventLog } from "../events/EventLog.js";
 import { classToFilePath, type Psr4Mapping } from "../fixer/classFilePath.js";
 import { cloneTargetAssets } from "./cloneAssets.js";
 import { checkoutDetached, resetWorktree } from "./gitOps.js";
+import { gitOnTarget } from "./git.js";
+import { assertUnderWorkRoot } from "./workRoot.js";
 import { readDotenvFile } from "./dotenv.js";
 import { writeNightShiftPhpunitConfig } from "./phpunitConfig.js";
 
@@ -108,12 +110,8 @@ export interface WorktreeHandle {
   readonly workspaceOutcome: WorkspaceOutcome;
 }
 
-// Resolved through PATH by design: git's install location varies by OS and package manager, and
-// this project's whole job is to drive the git binary already on the operator's machine, with
-// fixed, non-interpolated arguments (never user input), so a PATH-injection reading does not apply.
-function runGit(args: readonly string[], cwd: string): string {
-  // eslint-disable-next-line sonarjs/no-os-command-from-path
-  return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+function runGit(args: readonly string[], targetRepoPath: string): string {
+  return gitOnTarget(targetRepoPath, args);
 }
 
 /** Resolves ref (default HEAD) to a full commit SHA, so the pin is unambiguous and stable. */
@@ -133,12 +131,13 @@ export function createWorktree(targetRepoPath: string, worktreePath: string, com
   if (!isAbsolute(worktreePath)) {
     throw new Error(`createWorktree: worktreePath must be absolute; got "${worktreePath}". Resolve it before calling.`);
   }
+  assertUnderWorkRoot(worktreePath);
   mkdirSync(dirname(worktreePath), { recursive: true });
   runGit(["worktree", "add", "--detach", worktreePath, commit], targetRepoPath);
 }
 
 export function removeWorktree(targetRepoPath: string, worktreePath: string): void {
-  runGit(["worktree", "remove", "--force", worktreePath], targetRepoPath);
+  runGit(["worktree", "remove", "--force", assertUnderWorkRoot(worktreePath)], targetRepoPath);
 }
 
 export interface WorktreeListEntry {
@@ -431,14 +430,14 @@ export type RunComposer = (args: readonly string[], cwd: string) => void;
 // binary name with fixed/caller-built arguments, never raw user/model text.
 function defaultRunCp(source: string, dest: string): void {
   // eslint-disable-next-line sonarjs/no-os-command-from-path
-  execFileSync("cp", ["-Rc", source, dest]);
+  execFileSync("cp", ["-Rc", source, dest], { cwd: assertUnderWorkRoot(dirname(dest)) });
 }
 
 // Resolved through PATH for the same reason as defaultRunCp; args are always one of this file's
 // own fixed arrays, never model/user-supplied text.
 function defaultRunComposer(args: readonly string[], cwd: string): void {
   // eslint-disable-next-line sonarjs/no-os-command-from-path
-  execFileSync("composer", args, { cwd, stdio: "ignore" });
+  execFileSync("composer", args, { cwd: assertUnderWorkRoot(cwd), stdio: "ignore" });
 }
 
 export interface MaterializeVendorOptions {

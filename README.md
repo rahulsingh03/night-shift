@@ -16,11 +16,33 @@ This repo is independent of the target repo. Night Shift never edits Drop's main
 **M1 (Foundation), M2 (Hunter), M3 (Fixer + Verifier) and M4 (Supervisor, resume, pull-the-plug)
 are all built and tested.**
 
+## Judges: start here
+
+The doctor checks everything a run needs and says how to fix whatever is missing. It starts no run
+and calls no model.
+
+```bash
+npm install
+cp .env.example .env                        # then replace the placeholders
+npm run nightshift:doctor                   # add "-- --fake-model" to skip the model key check
+npm run nightshift -- --fake-model          # a first run with no model calls and no spend
+```
+
+Night Shift needs its own MySQL user, able to touch only its own test databases
+(`nightshift_test_hunter` and `nightshift_test_fixer`, which it creates itself). As a MySQL admin:
+
+```sql
+CREATE USER 'nightshift'@'%' IDENTIFIED BY 'choose-a-password';
+GRANT ALL PRIVILEGES ON `nightshift\_test\_%`.* TO 'nightshift'@'%';
+```
+
+Put the same name and password in `NIGHTSHIFT_DB_USERNAME` and `NIGHTSHIFT_DB_PASSWORD`. The host is
+`'%'` because a MySQL in Docker sees connections from your machine as coming from another address;
+for a MySQL installed directly on it, use `'localhost'` and `'127.0.0.1'` instead.
+
 ## Running it
 
 ```bash
-cp .env.example .env   # fill in OMEGA_MODEL and TARGET_REPO_PATH
-npm install
 npm run typecheck
 npm test                       # unit tests + coverage (lcov written to coverage/)
 npm run lint
@@ -30,6 +52,10 @@ npm run nightshift -- --fake-model              # start a run with no model call
 npm run nightshift -- --resume <run-id>         # continue a run after a crash or a stop
 bash scripts/pull-the-plug.sh [wait-seconds]    # kill -9 everything, resume, verify, PASS/FAIL
 ```
+
+A resumed run keeps the model, fake-model mode, budget (`MAX_USD`) and hours (`RUN_HOURS`) saved in its
+`run.json`. If a flag, the shell or `.env` now says something different, `--resume` refuses and names
+the difference; add `--override-model` to switch all of them to the current values.
 
 Every run's state lives under `runs/<run-id>/`: `run.json` (the run record: deadline, budget,
 status), `events.jsonl` (the append-only log), `queue.sqlite` (the task database, shared by both
@@ -132,5 +158,11 @@ the four isolation prefixes). Additional settings, all with safe defaults in `sr
 - Never modifies Drop's main branch, its working tree outside `.work/`, or its `.env`.
 - Every git operation Night Shift runs against Drop is scoped to one pinned commit's worktree, or
   the Fixer's own `nightshift/fix-<slug>` branch inside it.
-- The Fixer's `write_file` tool refuses `.git/`, `vendor/`, `node_modules/` and any `.env*` file.
-- No secrets are committed; `.env` is git-ignored, and `.env.example` ships with every value blank.
+- The agents' file tools follow symlinks and refuse anything outside their own worktree, in the target
+  checkout or in `PROTECTED_REPO_PATHS`. `write_file` (Fixer only) also refuses `.git`, `vendor/`,
+  `node_modules/`, `.env*` and `phpunit.nightshift.xml`. Each refusal is logged as `tool_denied`.
+- Every git call and spawned process must start inside `.work`. On the target repo itself only
+  `git rev-parse`, `ls-files` and `worktree` are allowed. The tests it runs are ordinary programs, though:
+  this is not an OS sandbox around them.
+- No secrets are committed; `.env` is git-ignored, and a test fails if `.env.example` ever contains
+  something that looks like a real key.

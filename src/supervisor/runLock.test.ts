@@ -74,7 +74,10 @@ describe.each([
   it("ignores a pid that now belongs to a different process", (test) => {
     const probe = RunLock.acquire(path, "run-1");
     // An OS sandbox can forbid ps; the lock then refuses on the pid alone, by design.
-    if (readLock()[0]!.startedAt === null) test.skip();
+    if (readLock()[0]!.startedAt === null) {
+      worker.kill("SIGKILL"); // afterEach does not run for a test skipped from inside
+      test.skip();
+    }
     probe.release();
     writeLock([{ name: "supervisor", pid: worker.pid!, startedAt: "2020-01-01T00:00:00.000Z", runId: "run-1" }]);
     RunLock.acquire(path, "run-2");

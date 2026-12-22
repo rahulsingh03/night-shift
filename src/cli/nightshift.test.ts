@@ -81,6 +81,10 @@ const ENV_KEYS = [
   "NIGHTSHIFT_QUEUE_DB_PATH",
 ] as const;
 
+it("--override-model without --resume is refused", async () => {
+  await expect(main(["--override-model", "--fake-model"])).rejects.toThrow(/only applies to --resume/);
+});
+
 describe("failureBanner", () => {
   it("prints the halt reason and the last error text, cut to 5 lines", () => {
     const banner = failureBanner("run-1", "worker_halted", "role=fixer halted after 5 failures", "1\n2\n3\n4\n5\n6");
@@ -197,8 +201,26 @@ describe("nightshift main (real child processes, --fake-model)", () => {
 
       // as if the first leg had been stopped after 4 of its 12 seconds: 8 seconds are left
       writeFileSync(join(runsRoot, runId!, "run.json"), JSON.stringify({ ...firstRecord, activeSeconds: 4 }), "utf8");
+
+      // a different current budget is refused, changing nothing
+      const beforeRefusal = readFileSync(join(runsRoot, runId!, "run.json"), "utf8");
+      process.env.MAX_USD = "50";
+      await expect(main(["--resume", runId!, "--fake-model"])).rejects.toThrow(/MAX_USD 100 -> 50.*--override-model/s);
+      expect(readFileSync(join(runsRoot, runId!, "run.json"), "utf8")).toBe(beforeRefusal);
+
+      // nothing set at all, not even --fake-model: run.json supplies every setting
+      delete process.env.MAX_USD;
+      delete process.env.RUN_HOURS;
+      delete process.env.NIGHTSHIFT_FAKE_MODEL;
+      delete process.env.OMEGA_MODEL;
       const resumedAt = Date.now();
-      await main(["--resume", runId!, "--fake-model"]);
+      await main(["--resume", runId!]);
+      expect(loadRun(runsRoot, runId!)).toMatchObject({ fakeModel: true, maxUsd: 100, model: null });
+      const workerSettings = readRunEvents().filter((e) => e.type === "config_resolved" && e.agent !== "supervisor").slice(-2);
+      expect(workerSettings.map((e) => e.agent).sort((a, b) => a.localeCompare(b))).toEqual(["fixer", "hunter"]);
+      const [one, two] = workerSettings.map((e) => e.detail.replace(/^role=\w+ /, ""));
+      expect(one).toBe(two);
+      expect(one).toContain(`model=none fakeModel=true maxUsd=100 runHours=${firstRecord.runHours}`);
 
       // the same run id, with a new deadline for the time left, stopped again
       expect(listRuns(runsRoot)).toEqual([runId]);

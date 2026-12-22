@@ -72,6 +72,8 @@ export function buildHunterResources(config: NightShiftConfig, runId: string): H
     : new RealHunterAgent({
         model: config.omegaModel as string, // loadConfig guarantees this is set unless fakeModel
         appPath: paths.hunterAppPath,
+        deniedRoots: [config.targetRepoPath, ...config.protectedRepoPaths],
+        events,
         childEnv,
         store: queue,
         spendLedger,
@@ -162,6 +164,8 @@ export function buildFixerResources(config: NightShiftConfig, runId: string, bas
     : new RealFixerAgent({
         model: config.omegaModel as string,
         appPath: paths.fixerAppPath,
+        deniedRoots: [config.targetRepoPath, ...config.protectedRepoPaths],
+        events,
         childEnv,
         store: queue,
         spendLedger,

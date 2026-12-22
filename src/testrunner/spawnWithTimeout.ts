@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { isAbsolute } from "node:path";
+import { assertUnderWorkRoot } from "../workspace/workRoot.js";
 
 export interface SpawnResult {
   readonly exitCode: number;
@@ -71,6 +72,12 @@ export function spawnWithTimeout(command: string, args: readonly string[], optio
   const relativeBinary = !options.shell && command.includes("/") && !isAbsolute(command);
   if (!isAbsolute(options.cwd) || relativeBinary) {
     const message = `\n[spawn refused] relative path: cwd="${options.cwd}" command="${command}"; both must be absolute`;
+    return Promise.resolve({ exitCode: -1, timedOut: false, output: message, stdout: "", stderr: message });
+  }
+  try {
+    assertUnderWorkRoot(options.cwd);
+  } catch (error) {
+    const message = `\n[spawn refused] ${error instanceof Error ? error.message : String(error)}`;
     return Promise.resolve({ exitCode: -1, timedOut: false, output: message, stdout: "", stderr: message });
   }
   return new Promise((resolve) => {

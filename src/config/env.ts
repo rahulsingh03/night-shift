@@ -4,9 +4,10 @@
  * an environment variable or a documented, named default.
  */
 
-import { realpathSync } from "node:fs";
-import { isAbsolute, posix, resolve, sep } from "node:path";
+import { isAbsolute, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isAtOrInside, realPathOf } from "./realPath.js";
+import { looksLikeSecret } from "./secrets.js";
 
 /**
  * Night Shift's own package root (the directory holding package.json). This file lives at
@@ -148,7 +149,7 @@ function readPositiveNumber(env: NodeJS.ProcessEnv, name: string, fallback: numb
   return parsed;
 }
 
-function readFlag(env: NodeJS.ProcessEnv, name: string): boolean {
+export function readFlag(env: NodeJS.ProcessEnv, name: string): boolean {
   const raw = env[name];
   return raw === "1" || raw === "true";
 }
@@ -183,23 +184,36 @@ function readClonePaths(env: NodeJS.ProcessEnv): string[] {
   });
 }
 
-function realOrResolved(path: string): string {
-  try {
-    return realpathSync(path);
-  } catch {
-    return resolve(path);
+/**
+ * OMEGA_MODEL is stored in run.json and logged, so it must be a provider:model id and nothing else.
+ * The value itself is left out of the error: it may be a key pasted into the wrong setting.
+ */
+function readModel(env: NodeJS.ProcessEnv): string | undefined {
+  const model = env.OMEGA_MODEL?.trim() || undefined;
+  if (model !== undefined && (!/^[a-z0-9_-]+:\S+$/i.test(model) || looksLikeSecret(model))) {
+    throw new NightShiftConfigError("OMEGA_MODEL must look like provider:model, e.g. openai:gpt-4o-mini, and never contain an API key.");
   }
+  return model;
+}
+
+/** Refuses a folder Night Shift writes to when it is inside the target repo or a protected one. */
+function assertOwnFolder(name: string, path: string, foreignRepos: readonly string[]): string {
+  const hit = findProtectedRoot(path, foreignRepos);
+  if (hit !== null) {
+    throw new NightShiftConfigError(`${name} ${JSON.stringify(path)} is inside ${JSON.stringify(hit)}, a repo Night Shift must not write to; refusing to start.`);
+  }
+  return path;
+}
+
+/** The runs folder alone, for reading a run.json before the rest of the config is known (--resume). */
+export function resolveRunsRoot(env: NodeJS.ProcessEnv, nightShiftRoot: string = NIGHTSHIFT_PACKAGE_ROOT): string {
+  return toAbsolute(nightShiftRoot, env.NIGHTSHIFT_RUNS_ROOT?.trim() || DEFAULT_RUNS_ROOT);
 }
 
 /** The protected path `candidate` resolves to or inside (by realpath), or null. */
 export function findProtectedRoot(candidate: string, protectedRepoPaths: readonly string[]): string | null {
-  const realCandidate = realOrResolved(candidate);
-  for (const protectedPath of protectedRepoPaths) {
-    const realProtected = realOrResolved(protectedPath);
-    const withSep = realProtected.endsWith(sep) ? realProtected : realProtected + sep;
-    if (realCandidate === realProtected || realCandidate.startsWith(withSep)) return protectedPath;
-  }
-  return null;
+  const realCandidate = realPathOf(candidate);
+  return protectedRepoPaths.find((protectedPath) => isAtOrInside(realPathOf(protectedPath), realCandidate)) ?? null;
 }
 
 /**
@@ -246,7 +260,7 @@ export function loadConfig(
   nightShiftRoot: string = NIGHTSHIFT_PACKAGE_ROOT
 ): NightShiftConfig {
   const fakeModel = readFlag(env, "NIGHTSHIFT_FAKE_MODEL");
-  const omegaModel = env.OMEGA_MODEL?.trim() || undefined;
+  const omegaModel = readModel(env);
   if (!fakeModel && !omegaModel) {
     throw new NightShiftConfigError(
       "OMEGA_MODEL is required unless NIGHTSHIFT_FAKE_MODEL=1 (fake-model mode)."
@@ -263,6 +277,9 @@ export function loadConfig(
       `TARGET_REPO_PATH ${JSON.stringify(targetRepoPath)} is, or is inside, protected repo ${JSON.stringify(protectedHit)} (PROTECTED_REPO_PATHS); refusing to start.`
     );
   }
+
+  const foreignRepos = [targetRepoPath, ...protectedRepoPaths];
+  const workRoot = toAbsolute(nightShiftRoot, env.NIGHTSHIFT_WORK_ROOT?.trim() || DEFAULT_WORK_ROOT);
 
   return Object.freeze({
     omegaModel,
@@ -287,8 +304,8 @@ export function loadConfig(
     // not trimmed: a password may legitimately start or end with whitespace
     dbPassword: env.NIGHTSHIFT_DB_PASSWORD === undefined || env.NIGHTSHIFT_DB_PASSWORD === "" ? undefined : env.NIGHTSHIFT_DB_PASSWORD,
     queueDbPath: toAbsolute(nightShiftRoot, env.NIGHTSHIFT_QUEUE_DB_PATH?.trim() || DEFAULT_QUEUE_DB_PATH),
-    runsRoot: toAbsolute(nightShiftRoot, env.NIGHTSHIFT_RUNS_ROOT?.trim() || DEFAULT_RUNS_ROOT),
-    workRoot: toAbsolute(nightShiftRoot, env.NIGHTSHIFT_WORK_ROOT?.trim() || DEFAULT_WORK_ROOT),
+    runsRoot: assertOwnFolder("NIGHTSHIFT_RUNS_ROOT", resolveRunsRoot(env, nightShiftRoot), foreignRepos),
+    workRoot: assertOwnFolder("NIGHTSHIFT_WORK_ROOT", workRoot, foreignRepos),
     nightShiftRoot,
     fakeModel,
     maxTokensPerTask: readPositiveNumber(env, "NIGHTSHIFT_MAX_TOKENS_PER_TASK", DEFAULT_MAX_TOKENS_PER_TASK),

@@ -17,6 +17,7 @@ export default defineConfig({
       },
     },
     include: ["src/**/*.test.ts"],
+    setupFiles: ["src/testing/confineToTmp.ts"],
     coverage: {
       provider: "v8",
       reporter: ["text", "lcov"],
