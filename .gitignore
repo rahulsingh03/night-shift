@@ -3,7 +3,6 @@ dist/
 coverage/
 .env
 .env.local
-runs/
 .work/
 *.sqlite
 *.sqlite-journal
@@ -11,3 +10,7 @@ runs/
 *.sqlite-shm
 .DS_Store
 .omega/
+runs/**/*.sqlite
+runs/**/*.sqlite-*
+runs-archive/
+.work/

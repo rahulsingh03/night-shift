@@ -1,0 +1,29 @@
+{
+  "runId": "run-20261222-153313",
+  "sessions": 1,
+  "stopReason": "model_key_rejected",
+  "runFailed": "reason=model_key_rejected role=hunter openrouter rejected the API key (HTTP 401): OPENROUTER_API_KEY is missing, wrong or revoked",
+  "workers": {
+    "hunter": {
+      "crashes": 1,
+      "restarts": 0,
+      "lastCrash": "openrouter rejected the API key (HTTP 401): OPENROUTER_API_KEY is missing, wrong or revoked; see the worker_halted event"
+    },
+    "fixer": {
+      "crashes": 0,
+      "restarts": 0,
+      "lastCrash": null
+    }
+  },
+  "soakRounds": 0,
+  "regressionChecks": 0,
+  "regressions": [],
+  "ignoredFlaky": [],
+  "tasks": {
+    "confirmed_flaky": 0,
+    "fixed": 0,
+    "needs_human": 0,
+    "marked_broken": 0,
+    "marked_unstable_environment": 0
+  }
+}

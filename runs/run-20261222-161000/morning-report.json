@@ -1,0 +1,40 @@
+{
+  "runId": "run-20261222-161000",
+  "sessions": 1,
+  "stopReason": "deadline_reached",
+  "runFailed": null,
+  "spend": "spend unknown: no price for openrouter:qwen/qwen4-35b-a3b (budget $3.00; 30 model calls recorded)",
+  "workers": {
+    "hunter": {
+      "crashes": 0,
+      "restarts": 0,
+      "lastCrash": null
+    },
+    "fixer": {
+      "crashes": 0,
+      "restarts": 0,
+      "lastCrash": null
+    }
+  },
+  "soakRounds": 2789,
+  "regressionChecks": 65,
+  "regressions": [],
+  "ignoredFlaky": [
+    "Tests\\Concurrency\\ReserveConcurrencyTest::it gives the last unit to exactly one of ten buyers",
+    "Tests\\Feature\\Domain\\CreateOrderTest::it the same event twice",
+    "Tests\\Feature\\Domain\\HandleReservedMessageTest::it creates the order and starts payment",
+    "Tests\\Feature\\Domain\\PurchaseFlowTest::it takes a buyer from reserve to a paid order",
+    "Tests\\Feature\\Domain\\StockRebuildTest::it refuses a plain warm once the counter exists, and rebuilds it with --force",
+    "Tests\\Feature\\Domain\\SweeperTest::it expires a hold for real once its ttl has run out",
+    "Tests\\Feature\\Http\\DropControllerTest::it lists every live drop on the dashboard",
+    "Tests\\Feature\\Http\\DropControllerTest::it lists non-draft drops on the dashboard, ordered by start time, excluding drafts",
+    "Tests\\Flaky\\OrderFlakeTest::it prices the demo drop in the default currency"
+  ],
+  "tasks": {
+    "confirmed_flaky": 11,
+    "fixed": 6,
+    "needs_human": 5,
+    "marked_broken": 0,
+    "marked_unstable_environment": 3
+  }
+}

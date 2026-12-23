@@ -1,0 +1,15 @@
+{
+  "runId": "run-20261222-161000",
+  "startedAt": "2026-12-22T16:10:00.989Z",
+  "runHours": 6,
+  "activeSeconds": 21603.943,
+  "activeCheckpointAt": "2026-12-22T22:10:04.932Z",
+  "deadlineAt": "2026-12-22T22:10:00.989Z",
+  "maxUsd": 3,
+  "baseCommit": "ec73fe511cd40829fcfb95e929fd8fb6d8202cda",
+  "targetRepoPath": "/Users/devrahul/programs/drop2",
+  "fakeModel": false,
+  "model": "openrouter:qwen/qwen4-35b-a3b",
+  "status": "stopped",
+  "stopReason": "deadline_reached"
+}

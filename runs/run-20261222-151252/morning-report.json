@@ -1,0 +1,29 @@
+{
+  "runId": "run-20261222-151252",
+  "sessions": 1,
+  "stopReason": "worker_exhausted",
+  "runFailed": "reason=worker_exhausted role=fixer crashed 6 times in 10 min (max 5)",
+  "workers": {
+    "hunter": {
+      "crashes": 0,
+      "restarts": 0,
+      "lastCrash": null
+    },
+    "fixer": {
+      "crashes": 6,
+      "restarts": 5,
+      "lastCrash": "    at async promptCacheHttpError (file:///Users/devrahul/programs/night-shift/node_modules/@future-agi/omega-core/dist/prompt-cache.js:139:19)\n    at async ChatCompletionsCompatibleProvider.chatCompletionEvents (file:///Users/devrahul/programs/night-shift/node_modules/@future-agi/omega-core/dist/models.js:814:68)\n    at async ChatCompletionsCompatibleProvider.stream (file:///Users/devrahul/programs/night-shift/node_modules/@future-agi/omega-core/dist/models.js:800:13)\n    at async runBudgetedSt"
+    }
+  },
+  "soakRounds": 0,
+  "regressionChecks": 0,
+  "regressions": [],
+  "ignoredFlaky": [],
+  "tasks": {
+    "confirmed_flaky": 0,
+    "fixed": 0,
+    "needs_human": 0,
+    "marked_broken": 0,
+    "marked_unstable_environment": 0
+  }
+}

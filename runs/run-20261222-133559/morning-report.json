@@ -1,0 +1,36 @@
+{
+  "runId": "run-20261222-133559",
+  "sessions": 2,
+  "stopReason": "signal",
+  "runFailed": null,
+  "workers": {
+    "hunter": {
+      "crashes": 0,
+      "restarts": 0,
+      "lastCrash": null
+    },
+    "fixer": {
+      "crashes": 0,
+      "restarts": 0,
+      "lastCrash": null
+    }
+  },
+  "soakRounds": 46,
+  "regressionChecks": 0,
+  "regressions": [],
+  "ignoredFlaky": [
+    "Tests\\Concurrency\\ReserveConcurrencyTest::it gives the last unit to exactly one of ten buyers",
+    "Tests\\Feature\\Domain\\PurchaseFlowTest::it takes a buyer from reserve to a paid order",
+    "Tests\\Feature\\Domain\\StockRebuildTest::it refuses a plain warm once the counter exists, and rebuilds it with --force",
+    "Tests\\Feature\\Http\\DropControllerTest::it lists every live drop on the dashboard",
+    "Tests\\Flaky\\OrderFlakeTest::it prices the demo drop in the default currency",
+    "Tests\\Flaky\\RandomFlakeTest::it picks a demo basket size below the per-user cap"
+  ],
+  "tasks": {
+    "confirmed_flaky": 9,
+    "fixed": 0,
+    "needs_human": 10,
+    "marked_broken": 0,
+    "marked_unstable_environment": 3
+  }
+}

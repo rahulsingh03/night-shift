@@ -1,0 +1,15 @@
+{"timestamp":"2026-12-22T15:36:29.144Z","worker":"hunter","model":"openrouter:qwen/qwen4-35b-a3b","inputTokens":7305,"outputTokens":534,"usd":0,"priced":false}
+{"timestamp":"2026-12-22T15:37:17.819Z","worker":"fixer","model":"openrouter:qwen/qwen4-35b-a3b","inputTokens":50309,"outputTokens":739,"usd":0,"priced":false}
+{"timestamp":"2026-12-22T15:38:06.542Z","worker":"hunter","model":"openrouter:qwen/qwen4-35b-a3b","inputTokens":4878,"outputTokens":643,"usd":0,"priced":false}
+{"timestamp":"2026-12-22T15:38:12.268Z","worker":"hunter","model":"openrouter:qwen/qwen4-35b-a3b","inputTokens":3319,"outputTokens":435,"usd":0,"priced":false}
+{"timestamp":"2026-12-22T15:38:31.385Z","worker":"fixer","model":"openrouter:qwen/qwen4-35b-a3b","inputTokens":43955,"outputTokens":1134,"usd":0,"priced":false}
+{"timestamp":"2026-12-22T15:39:22.639Z","worker":"hunter","model":"openrouter:qwen/qwen4-35b-a3b","inputTokens":7376,"outputTokens":545,"usd":0,"priced":false}
+{"timestamp":"2026-12-22T15:39:32.480Z","worker":"hunter","model":"openrouter:qwen/qwen4-35b-a3b","inputTokens":8777,"outputTokens":669,"usd":0,"priced":false}
+{"timestamp":"2026-12-22T15:39:56.125Z","worker":"fixer","model":"openrouter:qwen/qwen4-35b-a3b","inputTokens":14300,"outputTokens":680,"usd":0,"priced":false}
+{"timestamp":"2026-12-22T15:40:53.302Z","worker":"fixer","model":"openrouter:qwen/qwen4-35b-a3b","inputTokens":26914,"outputTokens":1068,"usd":0,"priced":false}
+{"timestamp":"2026-12-22T15:41:05.323Z","worker":"hunter","model":"openrouter:qwen/qwen4-35b-a3b","inputTokens":19428,"outputTokens":520,"usd":0,"priced":false}
+{"timestamp":"2026-12-22T15:41:19.864Z","worker":"fixer","model":"openrouter:qwen/qwen4-35b-a3b","inputTokens":19196,"outputTokens":899,"usd":0,"priced":false}
+{"timestamp":"2026-12-22T15:41:37.088Z","worker":"hunter","model":"openrouter:qwen/qwen4-35b-a3b","inputTokens":48144,"outputTokens":977,"usd":0,"priced":false}
+{"timestamp":"2026-12-22T15:42:03.684Z","worker":"hunter","model":"openrouter:qwen/qwen4-35b-a3b","inputTokens":3106,"outputTokens":369,"usd":0,"priced":false}
+{"timestamp":"2026-12-22T15:42:08.170Z","worker":"hunter","model":"openrouter:qwen/qwen4-35b-a3b","inputTokens":3394,"outputTokens":509,"usd":0,"priced":false}
+{"timestamp":"2026-12-22T15:42:21.478Z","worker":"fixer","model":"openrouter:qwen/qwen4-35b-a3b","inputTokens":41977,"outputTokens":1273,"usd":0,"priced":false}

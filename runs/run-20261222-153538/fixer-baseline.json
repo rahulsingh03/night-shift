@@ -1,0 +1,12 @@
+{
+  "baseCommit": "ec73fe511cd40829fcfb95e929fd8fb6d8202cda",
+  "seeds": [
+    800000,
+    800001,
+    800002
+  ],
+  "knownBroken": [
+    "Tests\\Flaky\\SharedStateFlakeTest::it starts the demo with no recorded visitor"
+  ],
+  "createdAt": "2026-12-22T15:36:40.533Z"
+}
