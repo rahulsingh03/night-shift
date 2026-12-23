@@ -291,27 +291,55 @@ candidate ──► confirmed_flaky ──► fixing ──► fixed
 ### Open the report
 
 When a run ends (its hours are used up, you stop it, or it fails), Night Shift writes an HTML report
-by itself and logs where it is: a `report_ready path=file:///...` line in `runs/night-shift.log`. To
-make (or remake) a report yourself, any time after a run:
-
-```bash
-npm run nightshift:report                    # the newest run
-npm run nightshift:report -- <run-id>        # a particular run
-npm run nightshift:report -- --open          # and open it in your browser
-```
-
-The last lines it prints are the report's path and a link you can click in most terminals:
+by itself and prints where it is, plus the command that serves it:
 
 ```text
-Report file: /Users/you/night-shift/runs/run-20261222-161000/report/index.html
+Report ready:
+  file:///Users/you/night-shift/runs/run-20261222-161000/report/index.html
+To open it in a browser from any terminal:
+  npm run nightshift:report -- run-20261222-161000 --serve
+```
+
+The same `report_ready path=file:///...` line is in `runs/night-shift.log`. To make (or remake) a
+report yourself, run `npm run nightshift:report` (the newest run) or
+`npm run nightshift:report -- <run-id>`. It always prints the report's absolute path on its own line.
+There are three ways to view it:
+
+**1. Click the `file://` link.** The last lines printed are:
+
+```text
+Report file:
+/Users/you/night-shift/runs/run-20261222-161000/report/index.html
 Report ready:
   file:///Users/you/night-shift/runs/run-20261222-161000/report/index.html
 ```
 
-The link is percent-encoded, so a folder name with spaces still works (`my%20projects`). If your
-terminal doesn't make it clickable, paste it into the browser's address bar. `--open` uses your
-system's own opener (`open` on macOS, `xdg-open` on Linux, `start` on Windows). If that fails, the
-command still succeeds and you open the link yourself.
+The link is percent-encoded, so a folder name with spaces still works (`my%20projects`). In iTerm2,
+VS Code, Ghostty, WezTerm and kitty you also get a clickable **Open the morning report** line. If
+your terminal doesn't make the link clickable, paste it into the browser's address bar.
+
+**2. Let Night Shift open it:** `npm run nightshift:report -- --open`. It uses your system's own
+opener (`open` on macOS, `xdg-open` on Linux, `start` on Windows). If that fails, the command still
+succeeds and prints the link.
+
+**3. Serve it over http** (for terminals or browsers that won't open `file://` links):
+
+```bash
+npm run nightshift:report -- <run-id> --serve            # add --open to open it too, --port N for another port
+```
+
+```text
+Report: http://127.0.0.1:4173/
+Serving only this run's report folder, on 127.0.0.1. Press Ctrl-C to stop.
+```
+
+The server listens on 127.0.0.1 only, so nobody else on your network can reach it. It serves only
+that run's `report/` folder (no parent folders, dotfiles or symlinks leading out of it) and stops on
+Ctrl-C. If port 4173 is busy it tries the next ten, then any free port. Night Shift never starts a
+server by itself: only this command does.
+
+Escape sequences (the clickable line) are only printed to a real terminal, and never with `NO_COLOR`
+set; the plain link is always printed.
 
 **Bookmark `runs/latest-report.html` once.** It's a tiny page that forwards to the newest run's
 report, and it is rewritten every time a report is made. The report is a single file with no

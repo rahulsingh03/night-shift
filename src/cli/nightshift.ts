@@ -54,15 +54,23 @@ export function failureBanner(runId: string, stopReason: string | null, reason: 
   );
 }
 
-function printRunEndReport(result: ReturnType<typeof reportAtRunEnd>): void {
-  if (result.ok) console.log(`Report ready:\n  ${result.url}`);
-  else console.log(`HTML report not written (${result.reason}); logged as report_failed. Retry with npm run nightshift:report.`);
+/**
+ * What the supervisor prints about the report: only the file:// path and the exact command that serves
+ * it. It never starts a server itself; an unattended run must not leave a port open.
+ */
+export function runEndReportLines(runId: string, result: ReturnType<typeof reportAtRunEnd>): string[] {
+  if (!result.ok) return [`HTML report not written (${result.reason}); logged as report_failed. Retry with npm run nightshift:report -- ${runId}`];
+  return ["Report ready:", `  ${result.url}`, "To open it in a browser from any terminal:", `  npm run nightshift:report -- ${runId} --serve`];
+}
+
+function printRunEndReport(runId: string, result: ReturnType<typeof reportAtRunEnd>): void {
+  for (const line of runEndReportLines(runId, result)) console.log(line);
 }
 
 /** The run's last steps: the HTML report, then (only if DISCORD_WEBHOOK_URL is set) the Discord message. Never throws. */
 async function reportAndNotify(config: NightShiftConfig, env: NodeJS.ProcessEnv, runId: string, events: EventLog): Promise<void> {
   const report = reportAtRunEnd({ runsRoot: config.runsRoot, runId, env, nightShiftRoot: NIGHTSHIFT_PACKAGE_ROOT, workRoot: config.workRoot, events });
-  printRunEndReport(report);
+  printRunEndReport(runId, report);
   const notified = await notifyAtRunEnd({ runsRoot: config.runsRoot, runId, env, data: report.ok ? report.data : null, events });
   if (notified.status === "sent") console.log("Morning report posted to Discord.");
   else if (notified.status === "skipped") console.log(`${notified.reason}.`);

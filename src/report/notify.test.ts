@@ -51,8 +51,8 @@ describe("postNotifications", () => {
 
 describe("parseReportArgs", () => {
   it("reads the run id and options, and names what is wrong", () => {
-    expect(parseReportArgs(["run-1", "--notify", "--out", "/reports/x"])).toEqual({ runId: "run-1", notify: true, open: false, outDir: "/reports/x", runsRoot: null });
-    expect(parseReportArgs(["--open"])).toEqual({ runId: null, notify: false, open: true, outDir: null, runsRoot: null });
+    expect(parseReportArgs(["run-1", "--notify", "--out", "/reports/x"])).toEqual({ runId: "run-1", notify: true, open: false, serve: false, port: null, outDir: "/reports/x", runsRoot: null });
+    expect(parseReportArgs(["--open"])).toEqual({ runId: null, notify: false, open: true, serve: false, port: null, outDir: null, runsRoot: null });
     expect(parseReportArgs(["run-1", "--out"])).toBe("--out needs a folder.");
     expect(parseReportArgs(["run-1", "--loud"])).toBe("Unknown option --loud.");
     expect(parseReportArgs(["a", "b"])).toBe("Unexpected argument b.");
