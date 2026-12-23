@@ -1,4 +1,4 @@
-# Night Shift: Flaky Test Hunter
+# Graveyard shift: Flaky Test Hunter
 
 Night Shift is a small team of AI agents that works on **another project's test suite** while you
 are away. It runs the suite again and again, finds the tests that sometimes pass and sometimes fail
