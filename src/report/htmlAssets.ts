@@ -344,7 +344,7 @@ export const REPORT_JS = String.raw`
       name.textContent = tick.testId;
       tip.appendChild(name);
     }
-    var left = parseFloat(button.style.left) || 0;
+    var left = Number.parseFloat(button.style.left) || 0;
     tip.style.left = button.style.left;
     tip.className = "tip" + (left < 18 ? " edge-l" : left > 82 ? " edge-r" : "");
     tip.hidden = false;
