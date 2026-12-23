@@ -22,6 +22,7 @@ import { selectConfiguredAdapter } from "../supervisor/buildContexts.js";
 import { globalLockPath, RunLock, runLockPath } from "../supervisor/runLock.js";
 import { SUPERVISOR_PID_ENV } from "../supervisor/workerGuard.js";
 import { SpendLedger } from "../supervisor/spendLedger.js";
+import { resolveRunDir } from "../supervisor/paths.js";
 import { runPathsFor } from "../supervisor/paths.js";
 import { redactSecrets } from "../testrunner/spawnWithTimeout.js";
 import { resolvePinnedCommit, setupIsolatedWorkspaces } from "../workspace/isolation.js";
@@ -106,6 +107,11 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   let overridden: readonly string[] = [];
   if (args.resumeRunId) {
     const runsRoot = resolveRunsRoot(env);
+    try {
+      resolveRunDir(runsRoot, runId); // the id comes from the command line: no '..', '/', or symlink out of runs/
+    } catch (error) {
+      throw new Error(`--resume: ${error instanceof Error ? error.message : String(error)}.`);
+    }
     if (!runExists(runsRoot, runId)) throw new Error(`--resume ${runId}: no such run in ${runsRoot}.`);
     ({ env, overridden } = resolveResumeSettings(runId, recordedSettings(loadRun(runsRoot, runId)), env, args.overrideModel));
   }

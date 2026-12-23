@@ -7,7 +7,9 @@ export const REPORT_INDEX = "index.html";
 /** A redirect page in the runs folder that always leads to the newest run's report. */
 export const LATEST_REPORT_FILE = "latest-report.html";
 
-export const RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+import { RUN_ID_PATTERN } from "../supervisor/paths.js";
+
+export { RUN_ID_PATTERN };
 
 function startedAtOf(runDir: string): string {
   try {

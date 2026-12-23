@@ -1,5 +1,38 @@
-import { isAbsolute, join } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { NightShiftConfig } from "../config/env.js";
+
+/**
+ * What a run id may look like (Night Shift makes ids like run-20261222-161000): letters, digits,
+ * '.', '_' and '-', starting with a letter or digit. So never '/', '\', NUL, '%', a leading dot or
+ * an absolute path; '..' is refused separately.
+ */
+export const RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const MAX_RUN_ID_LENGTH = 128;
+
+/** Why `runId` is not a run id, or null when it is one. Safe to print: the id is quoted and cut short. */
+export function runIdProblem(runId: string): string | null {
+  if (runId.length > 0 && runId.length <= MAX_RUN_ID_LENGTH && RUN_ID_PATTERN.test(runId) && !runId.includes("..")) return null;
+  return `${JSON.stringify(runId.slice(0, 80))} is not a run id (expected e.g. run-20261222-161000)`;
+}
+
+/**
+ * The folder of run `runId`: always exactly one level inside `runsRoot`. For ids that come from
+ * outside (command-line arguments, possibly typed by a model): refuses anything that is not a run id
+ * and a run folder that is a symlink leading out of the runs folder. Throws with a printable reason.
+ */
+export function resolveRunDir(runsRoot: string, runId: string): string {
+  const problem = runIdProblem(runId);
+  if (problem) throw new Error(problem);
+  if (!isAbsolute(runsRoot)) throw new Error("the runs folder must be an absolute path");
+  const root = resolve(runsRoot);
+  const runDir = resolve(root, runId);
+  if (dirname(runDir) !== root) throw new Error(`${runId} is not a folder directly inside the runs folder`);
+  if (existsSync(runDir) && dirname(realpathSync(runDir)) !== realpathSync(root)) {
+    throw new Error(`${runId} leads outside the runs folder (a symlink); refused`);
+  }
+  return runDir;
+}
 
 /** Every filesystem path one run touches, derived once from config + runId so nothing drifts. */
 export interface RunPaths {
@@ -30,6 +63,8 @@ export function runPathsFor(config: Pick<NightShiftConfig, "runsRoot" | "workRoo
       throw new Error(`runPathsFor: ${name} must be absolute (loadConfig resolves it); got "${value}".`);
     }
   }
+  const problem = runIdProblem(runId);
+  if (problem) throw new Error(`runPathsFor: ${problem}.`);
   const runDir = join(config.runsRoot, runId);
   const hunterWorktreePath = join(config.workRoot, "hunter");
   const fixerWorktreePath = join(config.workRoot, "fixer");

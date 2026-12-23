@@ -86,6 +86,12 @@ const ENV_KEYS = [
   "OPENAI_BASE_URL",
 ] as const;
 
+it("--resume refuses a run id that is a path, before reading or changing anything", async () => {
+  for (const runId of ["../outside", "/etc", "run-1/../../x", "..\\x"]) {
+    await expect(main(["--resume", runId, "--fake-model"])).rejects.toThrow(/^--resume: .* is not a run id/);
+  }
+});
+
 it("--override-model without --resume is refused", async () => {
   await expect(main(["--override-model", "--fake-model"])).rejects.toThrow(/only applies to --resume/);
 });
