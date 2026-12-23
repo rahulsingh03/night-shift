@@ -209,6 +209,15 @@ describe("a normal run", () => {
     expect(html).toContain('href="../../../README.md"');
   });
 
+  it("puts tabindex only on interactive elements, and uses Number.parseFloat/parseInt/isNaN in its script", () => {
+    const { html } = report("run-normal");
+    expect(html).toContain('<pre class="diff"'); // the run has a diff, so the case is really exercised
+    for (const match of html.matchAll(/<([a-z][a-z0-9-]*)\b[^>]*\btabindex=/gi)) {
+      expect(["a", "button", "input", "select", "textarea", "summary"]).toContain(match[1]!.toLowerCase());
+    }
+    expect(html).not.toMatch(/(?<![\w.])(?:parseFloat|parseInt|isNaN|isFinite)\(/);
+  });
+
   it("reads a copy: the run folder is unchanged and the temp copy is removed", () => {
     const before = readdirSync(join(runsRoot, "run-normal")).sort();
     const out = join(root, "out");

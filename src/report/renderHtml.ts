@@ -298,7 +298,7 @@ function diffBlock(diff: DiffView | null): string {
   const lines = diffLines(diff.lines);
   const body =
     diff.lines.length > 0
-      ? `<pre class="diff" tabindex="0" aria-label="Diff of the fix"><code>${lines}</code></pre>`
+      ? `<pre class="diff" aria-label="Diff of the fix"><code>${lines}</code></pre>`
       : `<p class="diff-missing">${WARN_ICON}This commit changes no code: only Night Shift's generated files, listed above.</p>`;
   const more = when(diff.moreLines > 0, `${plural(diff.moreLines, "more line")} not shown. `);
   const shortCommit = (diff.commit ?? "").slice(0, 12);
