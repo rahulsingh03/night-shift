@@ -60,7 +60,7 @@ export function failureBanner(runId: string, stopReason: string | null, reason: 
  */
 export function runEndReportLines(runId: string, result: ReturnType<typeof reportAtRunEnd>): string[] {
   if (!result.ok) return [`HTML report not written (${result.reason}); logged as report_failed. Retry with npm run nightshift:report -- ${runId}`];
-  return ["Report ready:", `  ${result.url}`, "To open it in a browser from any terminal:", `  npm run nightshift:report -- ${runId} --serve`];
+  return ["Report ready:", `  ${result.url}`, "To open it in your browser from any terminal:", `  npm run nightshift:serve -- ${runId}`];
 }
 
 function printRunEndReport(runId: string, result: ReturnType<typeof reportAtRunEnd>): void {

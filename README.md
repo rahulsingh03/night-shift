@@ -296,8 +296,8 @@ by itself and prints where it is, plus the command that serves it:
 ```text
 Report ready:
   file:///Users/you/night-shift/runs/run-20261222-161000/report/index.html
-To open it in a browser from any terminal:
-  npm run nightshift:report -- run-20261222-161000 --serve
+To open it in your browser from any terminal:
+  npm run nightshift:serve -- run-20261222-161000
 ```
 
 The same `report_ready path=file:///...` line is in `runs/night-shift.log`. To make (or remake) a
@@ -335,8 +335,10 @@ Report: http://127.0.0.1:12837/
 Serving only this run's report folder, on 127.0.0.1. Press Ctrl-C to stop.
 ```
 
-`nightshift:serve` is short for `nightshift:report -- --serve --open`; use `nightshift:report --
-<run-id> --serve` to serve without opening a browser. The port is a random free one between 10000
+Your browser opens at that address by itself; if it can't (no display, say), the command keeps
+serving and you open the printed link. `nightshift:serve` is short for `nightshift:report -- --serve`,
+and `--serve` always opens the browser; add `--no-open` to serve without opening it (for example
+over SSH). The port is a random free one between 10000
 and 15000. Night Shift tries up to 20 of them, then lets the system pick any free port. To choose
 the port yourself, add `--port N` (if N is busy it tries the next ten, then any free port).
 
@@ -469,6 +471,7 @@ _Screenshot of the Discord message: not taken yet._
 | `npm run pull-the-plug -- [wait-seconds]` | A crash drill: starts a run, `kill -9`s every process, resumes, and prints `PASS` or `FAIL`. |
 | `npm run reconcile -- <run-id> <kill-time>` | The check the drill uses: no task may change state while no process was alive. |
 | `npm run nightshift:report -- [run-id] [--open]` | Writes the HTML report for a run (default: the newest) and prints a clickable link to it. See [Open the report](#open-the-report). |
+| `npm run nightshift:serve -- [run-id]` | Serves the report on 127.0.0.1 (random port 10000-15000) and opens it in your browser; Ctrl-C stops it. `--no-open` serves only. |
 | `npm run nightshift:notify -- [run-id] [--dry-run] [--no-attach]` | Posts a run's report (default: the newest) to Discord. See [Morning report on Discord](#morning-report-on-discord). |
 
 To stop a run, press **Ctrl-C** (or send `SIGTERM`). The workers finish or give back their current

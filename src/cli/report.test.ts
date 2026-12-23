@@ -66,11 +66,11 @@ describe("nightshift:report", () => {
     expect(linked.lines.slice(-2)).toEqual([`  \u001b]8;;${url}\u001b\\Open the morning report\u001b]8;;\u001b\\`, `  ${url}`]);
   });
 
-  it("--serve serves the report on 127.0.0.1, prints the http URL on its own line, opens it with --open, and stops cleanly", async () => {
+  it("--serve serves the report on 127.0.0.1, prints the http URL on its own line, opens it in the browser by itself, and stops cleanly", async () => {
     const opened: string[] = [];
     let stop: () => void = () => undefined;
     let fetched: { status: number; body: string } | null = null;
-    const { code, lines } = await run(["run-old", "--serve", "--port", "0", "--open"], async (url) => {
+    const { code, lines } = await run(["run-old", "--serve", "--port", "0"], async (url) => {
       opened.push(url);
       return { ok: false, message: "could not run open (ENOENT)" };
     }, {
@@ -88,7 +88,7 @@ describe("nightshift:report", () => {
     expect(served).toMatch(/^Report: http:\/\/127\.0\.0\.1:\d+\/$/);
     expect(lines).toContain(htmlOf("run-old"));
     expect(opened).toEqual([served!.slice("Report: ".length)]);
-    expect(lines).toContain(`--open: could not open a browser (could not run open (ENOENT)); open the link instead: ${opened[0]}`);
+    expect(lines).toContain(`Could not open a browser (could not run open (ENOENT)); open the link instead: ${opened[0]}`);
     expect(fetched).toMatchObject({ status: 200 });
     expect(fetched!.body).toContain("<!doctype html>");
     expect(lines.at(-1)).toBe("Server stopped.");
@@ -97,7 +97,7 @@ describe("nightshift:report", () => {
   it("exits 0 on SIGINT when serving (a real child process), with no escape sequences on a non-TTY stdout", async () => {
     const tsx = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
     const script = join(dirname(fileURLToPath(import.meta.url)), "report.ts");
-    const child = spawn(process.execPath, ["--import", tsx, script, "run-new", "--serve", "--port", "0", "--runs-root", runsRoot], {
+    const child = spawn(process.execPath, ["--import", tsx, script, "run-new", "--serve", "--no-open", "--port", "0", "--runs-root", runsRoot], {
       cwd: root,
       env: { ...process.env, TERM_PROGRAM: "iTerm.app" },
       stdio: ["ignore", "pipe", "pipe"],
@@ -126,19 +126,37 @@ describe("nightshift:report", () => {
     expect(parseReportArgs(["r", "--serve"])).toMatchObject({ runId: "r", serve: true, port: null });
   });
 
+  it("--serve opens the browser unless --no-open; without --serve only --open does", () => {
+    expect(parseReportArgs(["--serve"])).toMatchObject({ serve: true, open: true });
+    expect(parseReportArgs(["--serve", "--no-open"])).toMatchObject({ serve: true, open: false });
+    expect(parseReportArgs(["--no-open", "--serve"])).toMatchObject({ serve: true, open: false });
+    expect(parseReportArgs([])).toMatchObject({ serve: false, open: false });
+    expect(parseReportArgs(["--open"])).toMatchObject({ serve: false, open: true });
+  });
+
+  it("--serve --no-open never calls the browser opener", async () => {
+    const opened: string[] = [];
+    const { code } = await run(["run-old", "--serve", "--no-open", "--port", "0"], async (url) => {
+      opened.push(url);
+      return { ok: true, message: "Opened with open." };
+    }, { waitForStop: () => Promise.resolve() });
+    expect(code).toBe(0);
+    expect(opened).toEqual([]);
+  });
+
   it("npm run nightshift:serve [-- run-id] serves and opens the report, on a random port", () => {
     const pkg = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "..", "package.json"), "utf8")) as { scripts: Record<string, string> };
-    expect(pkg.scripts["nightshift:serve"]).toBe("tsx src/cli/report.ts --serve --open");
+    expect(pkg.scripts["nightshift:serve"]).toBe("tsx src/cli/report.ts --serve");
     // npm appends the run id after the script's own flags.
-    expect(parseReportArgs(["--serve", "--open", "run-1"])).toMatchObject({ runId: "run-1", serve: true, open: true, port: null });
+    expect(parseReportArgs(["--serve", "run-1"])).toMatchObject({ runId: "run-1", serve: true, open: true, port: null });
   });
 
   it("at the end of a run, the supervisor prints only the file:// URL and the command that serves it", () => {
     expect(runEndReportLines("run-1", { ok: true, url: "file:///a%20b/runs/run-1/report/index.html", data: {} as never })).toEqual([
       "Report ready:",
       "  file:///a%20b/runs/run-1/report/index.html",
-      "To open it in a browser from any terminal:",
-      "  npm run nightshift:report -- run-1 --serve",
+      "To open it in your browser from any terminal:",
+      "  npm run nightshift:serve -- run-1",
     ]);
     expect(runEndReportLines("run-1", { ok: false, reason: "disk full" })[0]).toContain("report_failed");
   });
@@ -146,7 +164,7 @@ describe("nightshift:report", () => {
   it("--open that fails or throws is not fatal: the command still succeeds and prints the URL", async () => {
     const failing = await run(["run-old", "--open"], async () => ({ ok: false, message: "could not run xdg-open (ENOENT)" }));
     expect(failing.code).toBe(0);
-    expect(failing.lines).toContain(`--open: could not open a browser (could not run xdg-open (ENOENT)); open the link instead: ${pathToFileURL(htmlOf("run-old")).href}`);
+    expect(failing.lines).toContain(`Could not open a browser (could not run xdg-open (ENOENT)); open the link instead: ${pathToFileURL(htmlOf("run-old")).href}`);
     expect(failing.lines.at(-2)).toBe("Report ready:");
 
     const throwing = await run(["run-old", "--open"], () => Promise.reject(new Error("no display")));

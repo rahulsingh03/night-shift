@@ -16,7 +16,7 @@ import { linkLines } from "../report/terminalLink.js";
 import { configureWorkRoot } from "../workspace/workRoot.js";
 
 const USAGE =
-  "usage: npm run nightshift:report -- [run-id] [--serve] [--port N] [--open] [--notify] [--out <dir>] [--runs-root <dir>]   (default run: the newest)";
+  "usage: npm run nightshift:report -- [run-id] [--serve] [--port N] [--open | --no-open] [--notify] [--out <dir>] [--runs-root <dir>]   (default run: the newest)";
 
 export interface ReportArgs {
   /** Null: the newest run in the runs folder. */
@@ -39,7 +39,7 @@ function parsePort(value: string | undefined): number | null {
 export function parseReportArgs(argv: readonly string[]): ReportArgs | string {
   let runId: string | null = null;
   let notify = false;
-  let open = false;
+  let open: boolean | null = null;
   let serve = false;
   let port: number | null = null;
   let outDir: string | null = null;
@@ -48,6 +48,7 @@ export function parseReportArgs(argv: readonly string[]): ReportArgs | string {
     const arg = argv[i]!;
     if (arg === "--notify") notify = true;
     else if (arg === "--open") open = true;
+    else if (arg === "--no-open") open = false;
     else if (arg === "--serve") serve = true;
     else if (arg === "--port") {
       port = parsePort(argv[i + 1]);
@@ -64,7 +65,8 @@ export function parseReportArgs(argv: readonly string[]): ReportArgs | string {
     else return `Unexpected argument ${arg}.`;
   }
   if (port !== null && !serve) return "--port only applies with --serve.";
-  return { runId, notify, open, serve, port, outDir, runsRoot };
+  // --serve is always run by hand, so it opens the browser unless --no-open says not to.
+  return { runId, notify, open: open ?? serve, serve, port, outDir, runsRoot };
 }
 
 export interface ReportDeps {
@@ -103,7 +105,7 @@ async function tryOpen(url: string, open: NonNullable<ReportDeps["open"]>): Prom
 
 async function openOrSay(url: string, deps: ReportDeps, redact: (text: string) => string): Promise<void> {
   const failure = await tryOpen(url, deps.open ?? openInBrowser);
-  if (failure) deps.log(`--open: could not open a browser (${redact(failure)}); open the link instead: ${url}`);
+  if (failure) deps.log(`Could not open a browser (${redact(failure)}); open the link instead: ${url}`);
 }
 
 export async function main(argv: readonly string[], env: NodeJS.ProcessEnv, deps: ReportDeps): Promise<number> {
