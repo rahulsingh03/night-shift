@@ -13,4 +13,3 @@ coverage/
 runs/**/*.sqlite
 runs/**/*.sqlite-*
 runs-archive/
-.work/
