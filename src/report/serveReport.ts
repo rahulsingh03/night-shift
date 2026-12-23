@@ -10,8 +10,12 @@ import { extname, join, sep } from "node:path";
  */
 
 export const SERVE_HOST = "127.0.0.1";
-export const DEFAULT_SERVE_PORT = 4173;
-/** After the asked-for port: this many more, then one the OS assigns. */
+/** With no --port: a random port in this range (inclusive), so it rarely clashes with dev servers. */
+export const RANDOM_PORT_MIN = 10000;
+export const RANDOM_PORT_MAX = 15000;
+/** With no --port: how many different random ports to try before one the OS assigns. */
+export const RANDOM_PORT_TRIES = 20;
+/** After an asked-for port: this many more, then one the OS assigns. */
 export const PORT_FALLBACKS = 10;
 
 const CONTENT_TYPES: Readonly<Record<string, string>> = {
@@ -95,8 +99,23 @@ export function createReportServer(reportDir: string): Server {
   });
 }
 
-/** The ports to try in order: the asked-for one, the next ten, then 0 (the OS picks). Port 0 alone when 0 was asked for. */
-export function candidatePorts(port: number): number[] {
+/** Up to RANDOM_PORT_TRIES different ports from RANDOM_PORT_MIN..RANDOM_PORT_MAX, in random order. */
+export function randomPorts(random: () => number = Math.random): number[] {
+  const span = RANDOM_PORT_MAX - RANDOM_PORT_MIN + 1;
+  const picked = new Set<number>();
+  // Bounded, so a poor random source can only give fewer ports, never loop forever.
+  for (let draw = 0; draw < RANDOM_PORT_TRIES * 10 && picked.size < RANDOM_PORT_TRIES; draw += 1) {
+    picked.add(RANDOM_PORT_MIN + Math.min(span - 1, Math.floor(random() * span)));
+  }
+  return [...picked];
+}
+
+/**
+ * The ports to try in order, ending with 0 (the OS picks). No port asked for (null): random ports in
+ * 10000-15000. A port asked for: it, then the next ten. Port 0 alone when 0 was asked for.
+ */
+export function candidatePorts(port: number | null, random: () => number = Math.random): number[] {
+  if (port === null) return [...randomPorts(random), 0];
   if (port === 0) return [0];
   const ports: number[] = [];
   for (let p = port; p <= Math.min(65535, port + PORT_FALLBACKS); p += 1) ports.push(p);
@@ -119,10 +138,13 @@ function listenOnce(server: Server, port: number): Promise<"ok" | NodeJS.ErrnoEx
   });
 }
 
-/** Listens on 127.0.0.1 only, moving to the next candidate port while one is busy. Returns the port in use. */
-export async function listenWithFallback(server: Server, port: number): Promise<number> {
+/**
+ * Listens on 127.0.0.1 only, moving to the next candidate port while one is busy. Returns the port in use.
+ * Trying to listen is the availability check: a separate "is it free?" probe could lose a race.
+ */
+export async function listenWithFallback(server: Server, port: number | null, random: () => number = Math.random): Promise<number> {
   let lastError: NodeJS.ErrnoException | null = null;
-  for (const candidate of candidatePorts(port)) {
+  for (const candidate of candidatePorts(port, random)) {
     const result = await listenOnce(server, candidate);
     if (result === "ok") return (server.address() as AddressInfo).port;
     lastError = result;
@@ -138,9 +160,10 @@ export interface RunningServer {
   close(): Promise<void>;
 }
 
-export async function serveReport(reportDir: string, port: number = DEFAULT_SERVE_PORT): Promise<RunningServer> {
+/** port null: a random free port in 10000-15000. */
+export async function serveReport(reportDir: string, port: number | null = null, random: () => number = Math.random): Promise<RunningServer> {
   const server = createReportServer(reportDir);
-  const actual = await listenWithFallback(server, port);
+  const actual = await listenWithFallback(server, port, random);
   return {
     server,
     port: actual,

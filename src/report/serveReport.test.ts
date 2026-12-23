@@ -4,7 +4,18 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { candidatePorts, listenWithFallback, resolveRequest, serveReport, SERVE_HOST, type RunningServer } from "./serveReport.js";
+import {
+  candidatePorts,
+  listenWithFallback,
+  RANDOM_PORT_MAX,
+  RANDOM_PORT_MIN,
+  RANDOM_PORT_TRIES,
+  randomPorts,
+  resolveRequest,
+  serveReport,
+  SERVE_HOST,
+  type RunningServer,
+} from "./serveReport.js";
 
 let root: string;
 let reportDir: string;
@@ -122,6 +133,43 @@ describe("port selection", () => {
     expect(candidatePorts(4173)).toEqual([4173, 4174, 4175, 4176, 4177, 4178, 4179, 4180, 4181, 4182, 4183, 0]);
     expect(candidatePorts(65534)).toEqual([65534, 65535, 0]);
     expect(candidatePorts(0)).toEqual([0]);
+  });
+
+  it("with no port asked for, tries up to 20 different random ports in 10000-15000, then one the OS assigns", () => {
+    const ports = candidatePorts(null);
+    expect(ports.at(-1)).toBe(0);
+    const random = ports.slice(0, -1);
+    expect(random).toHaveLength(RANDOM_PORT_TRIES);
+    expect(new Set(random).size).toBe(RANDOM_PORT_TRIES);
+    for (const port of random) {
+      expect(port).toBeGreaterThanOrEqual(RANDOM_PORT_MIN);
+      expect(port).toBeLessThanOrEqual(RANDOM_PORT_MAX);
+    }
+    expect(randomPorts(() => 0)).toEqual([RANDOM_PORT_MIN]); // a stuck random source gives fewer ports, never a hang
+    expect(randomPorts(() => 0.999999999)).toEqual([RANDOM_PORT_MAX]);
+  });
+
+  it("serves on a random port in 10000-15000 by default, skipping one that is busy", async () => {
+    const blocker = createServer();
+    blockers.push(blocker);
+    let busy = RANDOM_PORT_MIN;
+    for (; busy < RANDOM_PORT_MAX; busy += 1) {
+      const bound = await new Promise<boolean>((resolve) => {
+        blocker.once("error", () => resolve(false));
+        blocker.listen(busy, SERVE_HOST, () => resolve(true));
+      });
+      if (bound) break;
+    }
+    const span = RANDOM_PORT_MAX - RANDOM_PORT_MIN + 1;
+    const toRandom = (port: number): number => (port - RANDOM_PORT_MIN + 0.5) / span;
+    // The busy port is drawn first, then the ports after it (wrapping inside the range).
+    const sequence = [busy, ...Array.from({ length: 40 }, (_, i) => RANDOM_PORT_MIN + ((busy - RANDOM_PORT_MIN + 1 + i) % span))];
+    running = await serveReport(reportDir, null, () => toRandom(sequence.shift() ?? RANDOM_PORT_MIN));
+    expect(running.port).not.toBe(busy);
+    expect(running.port).toBeGreaterThanOrEqual(RANDOM_PORT_MIN);
+    expect(running.port).toBeLessThanOrEqual(RANDOM_PORT_MAX);
+    expect((running.server.address() as AddressInfo).address).toBe("127.0.0.1");
+    expect((await raw(running.port, "/")).status).toBe(200);
   });
 
   it("moves on when the port is busy, and still binds to 127.0.0.1", async () => {

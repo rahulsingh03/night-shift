@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -124,6 +124,13 @@ describe("nightshift:report", () => {
     expect(parseReportArgs(["--serve", "--port", "abc"])).toBe("--port needs a number from 0 to 65535.");
     expect(parseReportArgs(["--port", "4173"])).toBe("--port only applies with --serve.");
     expect(parseReportArgs(["r", "--serve"])).toMatchObject({ runId: "r", serve: true, port: null });
+  });
+
+  it("npm run nightshift:serve [-- run-id] serves and opens the report, on a random port", () => {
+    const pkg = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "..", "package.json"), "utf8")) as { scripts: Record<string, string> };
+    expect(pkg.scripts["nightshift:serve"]).toBe("tsx src/cli/report.ts --serve --open");
+    // npm appends the run id after the script's own flags.
+    expect(parseReportArgs(["--serve", "--open", "run-1"])).toMatchObject({ runId: "run-1", serve: true, open: true, port: null });
   });
 
   it("at the end of a run, the supervisor prints only the file:// URL and the command that serves it", () => {

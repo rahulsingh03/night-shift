@@ -11,7 +11,7 @@ import { openInBrowser, type OpenResult } from "../report/openReport.js";
 import { makeRedactor } from "../report/redact.js";
 import { buildDiscordPayload, planAttachments, readAttachments, sendDiscord, validateWebhookUrl, type SendOptions } from "../report/discord.js";
 import type { ReportData } from "../report/reportData.js";
-import { DEFAULT_SERVE_PORT, serveReport, waitForStopSignal } from "../report/serveReport.js";
+import { serveReport, waitForStopSignal } from "../report/serveReport.js";
 import { linkLines } from "../report/terminalLink.js";
 import { configureWorkRoot } from "../workspace/workRoot.js";
 
@@ -24,7 +24,7 @@ export interface ReportArgs {
   readonly notify: boolean;
   readonly open: boolean;
   readonly serve: boolean;
-  /** Null: the default (4173). 0: one the OS assigns. */
+  /** Null: a random free port in 10000-15000. 0: one the OS assigns. */
   readonly port: number | null;
   readonly outDir: string | null;
   readonly runsRoot: string | null;
@@ -145,7 +145,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv, deps
     log(result.htmlPath);
     if (args.serve) {
       // Serves runs/<id>/report/ only (the outDir's report/ with --out); never started without --serve.
-      const running = await serveReport(dirname(result.htmlPath), args.port ?? DEFAULT_SERVE_PORT);
+      const running = await serveReport(dirname(result.htmlPath), args.port);
       log(`Report: ${running.url}`);
       for (const line of linkLines(running.url, isTTY, env).slice(0, -1)) log(line);
       log("Serving only this run's report folder, on 127.0.0.1. Press Ctrl-C to stop.");

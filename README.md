@@ -322,21 +322,27 @@ your terminal doesn't make the link clickable, paste it into the browser's addre
 opener (`open` on macOS, `xdg-open` on Linux, `start` on Windows). If that fails, the command still
 succeeds and prints the link.
 
-**3. Serve it over http** (for terminals or browsers that won't open `file://` links):
+**3. Serve it over http** (for terminals or browsers that won't open `file://` links). One command
+serves the report and opens it in your browser:
 
 ```bash
-npm run nightshift:report -- <run-id> --serve            # add --open to open it too, --port N for another port
+npm run nightshift:serve                   # the newest run
+npm run nightshift:serve -- <run-id>       # a particular run
 ```
 
 ```text
-Report: http://127.0.0.1:4173/
+Report: http://127.0.0.1:12837/
 Serving only this run's report folder, on 127.0.0.1. Press Ctrl-C to stop.
 ```
 
+`nightshift:serve` is short for `nightshift:report -- --serve --open`; use `nightshift:report --
+<run-id> --serve` to serve without opening a browser. The port is a random free one between 10000
+and 15000. Night Shift tries up to 20 of them, then lets the system pick any free port. To choose
+the port yourself, add `--port N` (if N is busy it tries the next ten, then any free port).
+
 The server listens on 127.0.0.1 only, so nobody else on your network can reach it. It serves only
 that run's `report/` folder (no parent folders, dotfiles or symlinks leading out of it) and stops on
-Ctrl-C. If port 4173 is busy it tries the next ten, then any free port. Night Shift never starts a
-server by itself: only this command does.
+Ctrl-C. Night Shift never starts a server by itself: only this command does.
 
 Escape sequences (the clickable line) are only printed to a real terminal, and never with `NO_COLOR`
 set; the plain link is always printed.
