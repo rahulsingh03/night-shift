@@ -30,8 +30,6 @@ const HUMAN_EVENT_TYPES: ReadonlySet<string> = new Set([
   "run_stopped",
   "report_ready",
   "report_failed",
-  "notify_sent",
-  "notify_failed",
   "startup_smoke_test_failed",
   "db_canary_failed",
 ]);

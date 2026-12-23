@@ -17,7 +17,7 @@ export interface RunEndReportOptions {
   readonly generate?: (options: GenerateOptions) => GenerateResult;
 }
 
-/** On success, `data` is the exact (redacted) data embedded in the HTML, for the Discord message. */
+/** On success, `data` is the exact (redacted) data embedded in the HTML. */
 export type RunEndReport = { readonly ok: true; readonly url: string; readonly data: ReportData } | { readonly ok: false; readonly reason: string };
 
 /**

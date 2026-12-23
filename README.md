@@ -364,7 +364,7 @@ server and no network requests, so it opens straight from disk, even offline.
 | `--serve` | Serves the report on 127.0.0.1 and opens it in your browser. Runs until Ctrl-C. |
 | `--no-open` | With `--serve`: serve only, don't open a browser. |
 | `--port N` | With `--serve`: use port N (0 to 65535) instead of a random one. Refused without `--serve`. |
-| `--notify` | Also posts the report to Discord (the same message as [`nightshift:notify`](#morning-report-on-discord)) and a short summary to `SLACK_WEBHOOK_URL`, whichever is set. |
+| `--notify` | Also posts a short plain-text summary to `SLACK_WEBHOOK_URL`, if it is set. |
 | `--out <dir>` | Writes the report to `<dir>` (`<dir>/report/index.html`, `<dir>/morning-report.md`) instead of the run's folder. Needed for a run that is still running: its folder is left alone. |
 | `--runs-root <dir>` | Looks for runs in `<dir>` instead of `NIGHTSHIFT_RUNS_ROOT` (default `runs`). |
 
@@ -379,7 +379,7 @@ Everything about a run is in `runs/<run-id>/`. You do not need to open most of t
 | --- | --- |
 | `report/index.html` | **Start here.** The night as a page: a timeline, what needs you, a logbook with a case file and diff per test, and an honest list of what went wrong. |
 | `morning-report.md` | The same report in plain text. Stop reason, spend, crashes per worker, and counts of flaky, fixed, needs-a-human and broken tests. Written when the run stops. |
-| `morning-report.json` | The report's data as JSON, written with the HTML report. The Discord message is built from the same data. |
+| `morning-report.json` | The report's data as JSON, written with the HTML report. |
 | `attempts/*.diff` | One diff per Fixer attempt that changed something, kept even when the fix was rejected. |
 | `events.jsonl` | The full log: one JSON line per event, never rewritten. Useful for digging into one task. |
 | `run.json` | The run's record: model, budget, hours, deadline, status. |
@@ -413,69 +413,6 @@ git log -p -1 nightshift/fix-<test-name>           # the fix and its diff
 Read the diff like any pull request before you merge it. If the commit also contains files Night
 Shift generates for its own test runs (`phpunit.nightshift.xml`, `.env.testing`), leave those out.
 
-### Morning report on Discord
-
-Night Shift can post the morning report to a Discord channel when a run ends.
-
-**1. Create a webhook.** In Discord: the channel's **Edit Channel** → **Integrations** →
-**Webhooks** → **New Webhook** → **Copy Webhook URL**.
-
-**2. Put it in `.env`** (never in a commit, a chat or an issue):
-
-```dotenv
-DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/...
-REPORT_URL=https://example.com/night-shift/report.html   # optional: the title links here
-```
-
-The webhook URL is a **secret**: anyone who has it can post to your channel. Night Shift never
-prints it, logs it, or puts it in events, reports or error messages, and it refuses any URL that
-doesn't start with `https://discord.com/api/webhooks/` (or `discordapp.com`).
-
-**3. That's it.** When a run ends, right after writing its report, the supervisor posts it and logs
-`notify_sent channel=discord`. To send (or resend) by hand:
-
-```bash
-npm run nightshift:notify                    # the newest run
-npm run nightshift:notify -- <run-id>        # a particular run
-npm run nightshift:notify -- --dry-run       # print the exact message, send nothing
-npm run nightshift:notify -- --no-attach     # without the two report files
-```
-
-`--dry-run` prints the exact JSON that would be sent, with the webhook shown as `<redacted>`. It
-works even without `DISCORD_WEBHOOK_URL`. `--runs-root <dir>` reads runs from another folder.
-`--discord` is accepted but changes nothing, because Discord is the only channel today. The run needs
-a report first (`runs/<id>/report/index.html`); if it has none, the command tells you to run
-`nightshift:report`.
-
-**What the message contains.** It is built from the same data as the HTML report, so the numbers
-always match:
-
-- one plain line: *Night Shift finished a watch on drop2: run-…*;
-- **Morning report**: the report's headline sentence, then Watched, Found, Fixed (fixes with no code
-  change counted separately), Needs you, Ghosts, Regressions, Crashes/restarts, Model, Spend
-  (including "spend unknown") and both commits. Green when nothing needs you, amber when something
-  does, red when the run failed;
-- **Needs you first**: up to 5 tests, each with its reason and the next step, then "+N more in the
-  report";
-- **Not so good**, always there: model errors, infrastructure failures, low-confidence fixes, spend
-  you can't trust, how many tests the verifier ignored, and a note on planted tests;
-- the HTML report and `morning-report.md` as attachments, each only if it is under 8 MB (a file left
-  out is named in the message).
-
-No diffs, paths, user or host names, database details or keys are sent, and nobody is ever pinged:
-mentions are switched off, even if a test name contains `@everyone`.
-
-**If it fails.** A message that can't be sent never changes how the run ended or its exit status.
-The run logs `notify_failed reason=...` (for example `Discord answered HTTP 401`) in `events.jsonl`
-and `runs/night-shift.log`, and you can resend with `npm run nightshift:notify`. Rate limits (HTTP
-429) are retried up to 3 times and server errors twice; each request times out after 15 seconds.
-Without `DISCORD_WEBHOOK_URL`, nothing is sent at the end of a run, and `nightshift:notify` says so
-and exits 1.
-
-<!-- Screenshot placeholder: add docs/screenshots/discord-morning-report.png and replace this comment with
-     ![The morning report in Discord](docs/screenshots/discord-morning-report.png) -->
-_Screenshot of the Discord message: not taken yet._
-
 ---
 
 ## Commands
@@ -491,7 +428,6 @@ _Screenshot of the Discord message: not taken yet._
 | `npm run reconcile -- <run-id> <kill-time>` | The check the drill uses: no task may change state while no process was alive. |
 | `npm run nightshift:report -- [run-id] [--open] [--serve [--no-open] [--port N]] [--notify] [--out <dir>] [--runs-root <dir>]` | Writes the HTML report for a run (default: the newest) and prints its path and a clickable link. See [every option](#open-the-report). |
 | `npm run nightshift:serve -- [run-id] [--no-open] [--port N]` | Serves the report on 127.0.0.1 (random port 10000-15000) and opens it in your browser; Ctrl-C stops it. `--no-open` serves only. |
-| `npm run nightshift:notify -- [run-id] [--dry-run] [--no-attach] [--runs-root <dir>]` | Posts a run's report (default: the newest) to Discord. See [Morning report on Discord](#morning-report-on-discord). |
 
 To stop a run, press **Ctrl-C** (or send `SIGTERM`). The workers finish or give back their current
 task, the run is marked stopped, and the morning report is written.
@@ -556,9 +492,7 @@ group is required.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `DISCORD_WEBHOOK_URL` | unset | Posts the morning report to this Discord channel when a run ends, and for `nightshift:notify`. A secret: see [Morning report on Discord](#morning-report-on-discord). |
-| `REPORT_URL` | unset | Optional. An `http(s)` link the Discord message's title points to, if you publish the report somewhere. |
-| `SLACK_WEBHOOK_URL` | unset | Only used by `nightshift:report --notify`: posts a short plain-text summary to Slack. |
+| `SLACK_WEBHOOK_URL` | unset | Only used by `nightshift:report --notify`: posts a short plain-text summary to Slack. A secret: never printed or logged. |
 | `NO_COLOR` | unset | Any value: no escape sequences in the terminal (no clickable **Open the morning report** line). The plain link is still printed. |
 
 ### Rarely changed
@@ -588,8 +522,7 @@ Relative paths are taken from the Night Shift folder, never from where you run t
 - Night Shift only ever uses its own test databases and Redis prefixes, through its own MySQL user.
 - API keys are never written to `run.json`, logs or reports, and are removed from error messages.
   A test fails if `.env.example` ever contains something that looks like a real key.
-- The Discord webhook URL is never printed or logged. The Discord message leaves out diffs, paths,
-  user and host names, database details and keys, and mentions are switched off.
+- Webhook URLs are secrets too: they are never printed or logged, and are removed from reports.
 - The report server (`--serve`) listens on 127.0.0.1 only and serves only that run's `report/`
   folder. It answers only GET requests, refuses `..` (also encoded), dotfiles, symlinks out of the
   folder and unknown file types, and sends `Cache-Control: no-store`. Night Shift never starts it by
@@ -618,8 +551,6 @@ Relative paths are taken from the Night Shift folder, never from where you run t
 | `--port only applies with --serve` | Add `--serve`, or use `npm run nightshift:serve -- --port N`. |
 | `... is still running ... Pass --out <dir>` | The report won't write into a live run's folder. Add `--out /tmp/report`, or wait until the run stops. |
 | `report_failed reason=...` in the log | The run ended but its report wasn't written. Run `npm run nightshift:report -- <run-id>`. |
-| `notify_failed reason=...` or `Discord message not sent` | See [If it fails](#morning-report-on-discord). Resend with `npm run nightshift:notify -- <run-id>`. |
-| `DISCORD_WEBHOOK_URL is not a Discord webhook URL` | Copy the URL again from Discord. It must start with `https://discord.com/api/webhooks/`. |
 
 ---
 
@@ -638,7 +569,7 @@ Redis, no network and no API key.
 
 | Folder | What lives there |
 | --- | --- |
-| `src/cli/` | Entry points: `nightshift.ts` (the supervisor), `hunterWorker.ts`, `fixerWorker.ts`, `doctor.ts`, `reconcile.ts`, `report.ts` (`nightshift:report` and `nightshift:serve`), `notify.ts` (`nightshift:notify`). |
+| `src/cli/` | Entry points: `nightshift.ts` (the supervisor), `hunterWorker.ts`, `fixerWorker.ts`, `doctor.ts`, `reconcile.ts`, `report.ts` (`nightshift:report` and `nightshift:serve`). |
 | `src/supervisor/` | Starting, watching and restarting workers; run records, locks, spend, model settings. |
 | `src/hunter/` | The hunt loop, the flaky/broken rule (`classify.ts`), pass/fail tallies, the Hunter's AI. |
 | `src/fixer/` | The fix loop, one fix attempt (`runFixer.ts`), outage handling, re-checks of old fixes, the Fixer's AI. |
@@ -648,7 +579,7 @@ Redis, no network and no API key.
 | `src/workspace/` | Worktrees, git helpers, per-role isolation, the rule that every process runs inside `.work/`. |
 | `src/tools/` | The tools the agents can call, with their path checks. |
 | `src/events/` | The event log, the human log, and the morning report's input. |
-| `src/report/` | The morning report: its data (`reportData.ts`), HTML and Markdown (`renderHtml.ts`, `renderMarkdown.ts`), redaction (`redact.ts`), writing it at run end (`runEndReport.ts`), the Discord message (`discord.ts`, `runEndNotify.ts`), the local server (`serveReport.ts`), opening a browser (`openReport.ts`) and clickable terminal links (`terminalLink.ts`). |
+| `src/report/` | The morning report: its data (`reportData.ts`), HTML and Markdown (`renderHtml.ts`, `renderMarkdown.ts`), redaction (`redact.ts`), writing it at run end (`runEndReport.ts`), the optional Slack summary (`notify.ts`), the local server (`serveReport.ts`), opening a browser (`openReport.ts`) and clickable terminal links (`terminalLink.ts`). |
 | `php/` | Small PHP helpers for the MySQL check and per-role database setup. |
 | `scripts/pull-the-plug.sh` | The crash drill. |
 

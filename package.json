@@ -18,7 +18,6 @@
     "nightshift:doctor": "tsx src/cli/doctor.ts",
     "nightshift:report": "tsx src/cli/report.ts",
     "nightshift:serve": "tsx src/cli/report.ts --serve",
-    "nightshift:notify": "tsx src/cli/notify.ts",
     "reconcile": "tsx src/cli/reconcile.ts",
     "pull-the-plug": "bash scripts/pull-the-plug.sh"
   },

@@ -1,7 +1,8 @@
 import { shortTestName } from "./format.js";
 import type { Part, ReportData } from "./reportData.js";
 
-const DISCORD_LIMIT = 1900;
+/** Keeps the summary short enough for a chat message. */
+const SUMMARY_LIMIT = 1900;
 
 function partText(part: Part): string {
   if ("t" in part) return part.t;
@@ -32,21 +33,21 @@ export function buildNotifySummary(data: ReportData, reportPath: string): string
   }
   lines.push(`Report: ${reportPath}`);
   const text = lines.join("\n");
-  return text.length > DISCORD_LIMIT ? `${text.slice(0, DISCORD_LIMIT - 1)}…` : text;
+  return text.length > SUMMARY_LIMIT ? `${text.slice(0, SUMMARY_LIMIT - 1)}…` : text;
 }
 
 export type FetchLike = (url: string, init: { method: string; headers: Record<string, string>; body: string }) => Promise<{ ok: boolean; status: number }>;
 
 export interface NotifyResult {
-  readonly service: "Discord" | "Slack";
+  readonly service: "Slack";
   readonly ok: boolean;
   /** Safe to print: never contains the webhook URL. */
   readonly message: string;
 }
 
 /**
- * Posts the plain-text summary to SLACK_WEBHOOK_URL. (Discord gets the richer message built in
- * discord.ts.) The URL is a secret: never printed or returned; a failure reports only the HTTP status.
+ * Posts the plain-text summary to SLACK_WEBHOOK_URL. The URL is a secret: never printed or returned;
+ * a failure reports only the HTTP status.
  */
 export async function postNotifications(env: NodeJS.ProcessEnv, summary: string, fetchImpl: FetchLike): Promise<NotifyResult[]> {
   const targets: { service: NotifyResult["service"]; url: string | undefined; body: Record<string, string> }[] = [{ service: "Slack", url: env.SLACK_WEBHOOK_URL?.trim(), body: { text: summary } }];
