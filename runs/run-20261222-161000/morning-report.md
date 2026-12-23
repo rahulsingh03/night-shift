@@ -427,6 +427,6 @@ Full diff: `git show 4f9eb75ae9dc`
 
 ---
 
-Run run-20261222-161000 · Night Shift commit 84865b6d7aee (at report time) · target commit ec73fe511cd4 · model openrouter:qwen/qwen4-35b-a3b · generated 07:40 UTC, 23 Dec 2026
+Run run-20261222-161000 · Night Shift commit d4830dceac72 (at report time) · target commit ec73fe511cd4 · model openrouter:qwen/qwen4-35b-a3b · generated 08:41 UTC, 23 Dec 2026
 
 How to read this report: see README.md, "Reading the results".
